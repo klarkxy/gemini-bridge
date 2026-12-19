@@ -551,7 +551,7 @@ func TestCurlPresetSchemeSSRFAndPathGuards(t *testing.T) {
 	allowed := [][]string{
 		{"https://example.com"},
 		{"http://example.com/path?q=1"},
-		{"-sSL", "https://example.com"},
+		{"-sS", "https://example.com"},
 		{"--url", "https://example.com"},
 		{"-o", filepath.Join(e.root, "out.txt"), "https://example.com"},
 		{"-o", "-", "https://example.com"},

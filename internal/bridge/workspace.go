@@ -168,55 +168,111 @@ func ResolveWorkspaceCwd(w WorkspaceConfig, requested string) (resolved, errCode
 	return "", ErrCodeWorkspaceOutside, "cwd is outside the configured workspace roots: " + real
 }
 
-// ValidateWorkspacePathArg checks a path-like argument (e.g. docker mount
-// source, git -C, kubectl -f) against the allowed workspace roots.
-func ValidateWorkspacePathArg(roots []string, cwd, raw string) (errCode, msg string) {
+// resolveRealWithMissingTail resolves p to its real on-disk path even when the
+// final components do not exist yet (for example a new output file). The
+// deepest existing ancestor is resolved through RealPath (following symlinks
+// and NTFS junctions) and the remaining non-existent suffix is re-attached.
+// Any resolution error (dangling link, permission error, non-directory
+// ancestor, ...) is returned so callers can fail closed.
+func resolveRealWithMissingTail(p string) (string, error) {
+	cur := filepath.Clean(p)
+	tail := make([]string, 0, 4)
+	for {
+		_, lerr := os.Lstat(cur)
+		if lerr == nil {
+			real, rerr := RealPath(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			if len(tail) == 0 {
+				return real, nil
+			}
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, real)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...), nil
+		}
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return "", lerr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", lerr
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// workspacePathCandidate normalizes a path-like argument to an absolute clean
+// path relative to cwd when needed.
+func workspacePathCandidate(cwd, arg string) (candidate, errCode, msg string) {
+	if filepath.IsAbs(arg) {
+		if len(arg) >= 2 && arg[1] == ':' && len(arg) > 2 && arg[2] != '\\' && arg[2] != '/' {
+			return "", ErrCodeWorkspaceInvalid, "drive-relative path is not allowed: " + arg
+		}
+		return filepath.Clean(arg), "", ""
+	}
+	if len(arg) >= 2 && arg[1] == ':' {
+		return "", ErrCodeWorkspaceInvalid, "drive-relative path is not allowed: " + arg
+	}
+	return filepath.Clean(filepath.Join(cwd, arg)), "", ""
+}
+
+// resolveWorkspacePathArg validates a path-like argument and returns its
+// resolved real path. It never short-circuits on a lexical prefix check: the
+// target is always resolved through its deepest existing ancestor and then
+// compared against the real paths of the configured roots.
+func resolveWorkspacePathArg(roots []string, cwd, raw string) (resolved, errCode, msg string) {
 	if len(roots) == 0 {
-		return ErrCodeWorkspaceNotConfigured, "no workspace roots configured"
+		return "", ErrCodeWorkspaceNotConfigured, "no workspace roots configured"
 	}
 	arg := strings.TrimSpace(raw)
 	if arg == "" {
-		return ErrCodeWorkspaceInvalid, "empty path argument"
+		return "", ErrCodeWorkspaceInvalid, "empty path argument"
 	}
 	if strings.ContainsAny(arg, "\x00\r\n") {
-		return ErrCodeWorkspaceInvalid, "path argument contains control characters"
+		return "", ErrCodeWorkspaceInvalid, "path argument contains control characters"
 	}
 	if strings.HasPrefix(arg, `\\`) || strings.HasPrefix(arg, `//`) {
-		return ErrCodeWorkspaceOutside, "UNC/network and device paths are not allowed: " + arg
+		return "", ErrCodeWorkspaceOutside, "UNC/network and device paths are not allowed: " + arg
 	}
-	var candidate string
-	if filepath.IsAbs(arg) {
-		if len(arg) >= 2 && arg[1] == ':' && len(arg) > 2 && arg[2] != '\\' && arg[2] != '/' {
-			return ErrCodeWorkspaceInvalid, "drive-relative path is not allowed: " + arg
-		}
-		candidate = filepath.Clean(arg)
-	} else {
-		if len(arg) >= 2 && arg[1] == ':' {
-			return ErrCodeWorkspaceInvalid, "drive-relative path is not allowed: " + arg
-		}
-		candidate = filepath.Clean(filepath.Join(cwd, arg))
+	candidate, code, m := workspacePathCandidate(cwd, arg)
+	if code != "" {
+		return "", code, m
 	}
-	checkReal := func(root, target string) bool {
-		if PathWithin(root, target) {
-			return true
-		}
-		if r, err := RealPath(target); err == nil {
-			if rr, err2 := RealPath(root); err2 == nil && PathWithin(rr, r) {
-				return true
-			}
-		}
-		return false
+	realTarget, rerr := resolveRealWithMissingTail(candidate)
+	if rerr != nil {
+		return "", ErrCodeWorkspaceInvalid, "cannot resolve path argument: " + rerr.Error()
 	}
+	anyRoot := false
 	for _, root := range roots {
 		normRoot, err := NormalizeWorkspaceInput(root, false)
 		if err != nil {
 			continue
 		}
-		if checkReal(normRoot, candidate) {
-			return "", ""
+		realRoot, err := RealPath(normRoot)
+		if err != nil {
+			continue
+		}
+		anyRoot = true
+		if PathWithin(realRoot, realTarget) {
+			return realTarget, "", ""
 		}
 	}
-	return ErrCodeWorkspaceOutside, "path is outside the configured workspace roots: " + arg
+	if !anyRoot {
+		return "", ErrCodeWorkspaceInvalid, "cannot resolve any configured workspace root"
+	}
+	return "", ErrCodeWorkspaceOutside, "path is outside the configured workspace roots: " + arg
+}
+
+// ValidateWorkspacePathArg checks a path-like argument (e.g. docker mount
+// source, git -C, kubectl -f) against the allowed workspace roots.
+func ValidateWorkspacePathArg(roots []string, cwd, raw string) (errCode, msg string) {
+	_, code, m := resolveWorkspacePathArg(roots, cwd, raw)
+	return code, m
 }
 
 // DefaultGBInstallDir returns ~/.gemini/users/user1.

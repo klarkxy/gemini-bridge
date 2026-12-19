@@ -165,7 +165,7 @@ func (s *Service) evaluateCLI(cfg *Config, tool *ToolConfig, argv []string, rawC
 	if !strings.HasPrefix(strings.ToLower(tool.Executable), `\\`) && IsShellWrapperExt(tool.Executable) {
 		return denyVerdict(ErrCodeToolChanged, "shell wrapper executables are not supported")
 	}
-	identity, err := s.cachedIdentity(tool.Executable)
+	identity, err := FileIdentity(tool.Executable)
 	if err != nil {
 		return denyVerdict(ErrCodeToolMissing, "tool executable is missing or unreadable: "+tool.Executable)
 	}
@@ -201,11 +201,13 @@ func (s *Service) evaluateCLI(cfg *Config, tool *ToolConfig, argv []string, rawC
 	}
 
 	denyFlags := make([]string, 0, len(tool.DenyFlags)+8)
+	var shortValue func(byte) bool
 	if hasPreset {
 		denyFlags = append(denyFlags, preset.HardDenyFlags...)
+		shortValue = preset.shortValue
 	}
 	denyFlags = append(denyFlags, tool.DenyFlags...)
-	if arg, _, hit := MatchDenyFlag(args, denyFlags); hit {
+	if arg, _, hit := matchDenyFlags(args, denyFlags, shortValue); hit {
 		v := denyVerdict(ErrCodeDenyFlag, fmt.Sprintf("flag %q is permanently blocked (deny flag list)", arg))
 		v.HardDenied = true
 		v.MatchedPath = matched
