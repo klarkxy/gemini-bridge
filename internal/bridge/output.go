@@ -218,6 +218,12 @@ func (b *outputBuffer) tailPage(n int) outputPage {
 				idx--
 			}
 		}
+		// Head trimming may leave orphan UTF-8 continuation bytes at the
+		// front of the buffer; if backing up landed on one (idx reached 0),
+		// snap forward to the first rune start so the page stays valid UTF-8.
+		for idx < int64(len(b.data)) && isUTF8Continuation(b.data[idx]) {
+			idx++
+		}
 		off = start + idx
 	}
 	// A single page is capped at OutputPageSize; if backing up to a rune

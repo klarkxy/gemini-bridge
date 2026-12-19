@@ -652,6 +652,41 @@ func TestIssue5OutputTailPage(t *testing.T) {
 	if len(empty.Stdout) != 0 || empty.HasMore || empty.NextOffset != 0 {
 		t.Fatalf("empty tail: %+v", empty)
 	}
+	// Head-trimmed buffer starting with orphan UTF-8 continuation bytes:
+	// maxBytes=4 keeps the tail bytes of "a中xy" (orphan b8 ad + "xy");
+	// tailPage(3) backs up onto the orphan continuations and must snap
+	// forward to the first rune start instead of returning invalid UTF-8.
+	b6 := newOutputBuffer(4)
+	b6.append('o', []byte("a中xy"))
+	if got := string(b6.data); got != "\xb8\xadxy" {
+		t.Fatalf("head-trimmed buffer setup: %x", b6.data)
+	}
+	p = b6.tailPage(3)
+	if !utf8Valid(p.Stdout) {
+		t.Fatalf("orphan-continuation tail invalid UTF-8: %x", p.Stdout)
+	}
+	if string(p.Stdout) != "xy" {
+		t.Fatalf("orphan-continuation tail=%q want %q", p.Stdout, "xy")
+	}
+	if p.HasMore || p.NextOffset != b6.endOffset || p.Offset+int64(len(p.Stdout)) != p.NextOffset {
+		t.Fatalf("orphan-continuation tail page offsets: %+v", p)
+	}
+	if stdout, _, enc := encodeOutput(p.Stdout, nil); enc != "" || stdout != "xy" {
+		t.Fatalf("orphan-continuation tail fell back to base64: stdout=%q enc=%q", stdout, enc)
+	}
+	// Buffer consisting only of orphan continuation bytes: safe empty page
+	// anchored at the end, never invalid UTF-8.
+	b7 := newOutputBuffer(2)
+	b7.append('o', []byte{0xb8, 0xad})
+	for _, n := range []int{1, 2, 10} {
+		p = b7.tailPage(n)
+		if len(p.Stdout) != 0 || len(p.Stderr) != 0 || !utf8Valid(p.Stdout) {
+			t.Fatalf("all-continuation tail(%d): %+v", n, p)
+		}
+		if p.Offset != b7.endOffset || p.NextOffset != b7.endOffset || p.HasMore {
+			t.Fatalf("all-continuation tail(%d) offsets: %+v", n, p)
+		}
+	}
 }
 
 func utf8Valid(b []byte) bool {

@@ -792,6 +792,32 @@ func (o *globalOpts) outputJobResponse(action string, resp *bridge.ProtocolRespo
 }
 
 // parseJobListRequest parses job.list flags (key/pipe/limit/filters/json).
+// normalizeJobListCwd resolves local relative --cwd values (such as ".")
+// against the client's current directory so they match the absolute paths
+// recorded on submitted jobs. Explicit drive-qualified Windows paths are
+// preserved verbatim so cross-platform tests keep working.
+func normalizeJobListCwd(raw string) string {
+	cwd := strings.TrimSpace(raw)
+	if cwd == "" || filepath.IsAbs(cwd) || hasWindowsDrivePrefix(cwd) {
+		return cwd
+	}
+	if wd, err := os.Getwd(); err == nil {
+		return filepath.Join(wd, cwd)
+	}
+	return cwd
+}
+
+func hasWindowsDrivePrefix(p string) bool {
+	if len(p) < 3 {
+		return false
+	}
+	c := p[0]
+	if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+		return false
+	}
+	return p[1] == ':' && (p[2] == '\\' || p[2] == '/')
+}
+
 func parseJobListRequest(rest []string, o *globalOpts) (*bridge.ClientRequest, error) {
 	limit := 50
 	var cwd, tool, status, since string
@@ -823,7 +849,7 @@ func parseJobListRequest(rest []string, o *globalOpts) (*bridge.ClientRequest, e
 		Action:  "job.list",
 		APIKey:  o.resolveToken(),
 		Limit:   limit,
-		Cwd:     strings.TrimSpace(cwd),
+		Cwd:     normalizeJobListCwd(cwd),
 		Tool:    strings.TrimSpace(tool),
 		Status:  status,
 		Since:   since,

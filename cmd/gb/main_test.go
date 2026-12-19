@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"gemini-bridge/internal/bridge"
@@ -41,6 +43,43 @@ func TestParseJobListRequestFilters(t *testing.T) {
 		if _, err := parseJobListRequest(args, &globalOpts{}); err == nil {
 			t.Fatalf("%s: expected error", name)
 		}
+	}
+}
+
+func TestParseJobListRequestNormalizesRelativeCwd(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	// Local relative paths are resolved against the client's current dir so
+	// they match the absolute cwd recorded on submitted jobs.
+	for _, raw := range []string{".", "./", "sub/../."} {
+		req, err := parseJobListRequest([]string{"--cwd", raw}, &globalOpts{})
+		if err != nil {
+			t.Fatalf("parse --cwd %q: %v", raw, err)
+		}
+		if req.Cwd != wd || !filepath.IsAbs(req.Cwd) {
+			t.Fatalf("--cwd %q normalized to %q, want absolute %q", raw, req.Cwd, wd)
+		}
+	}
+	rel, err := parseJobListRequest([]string{"--cwd", "child"}, &globalOpts{})
+	if err != nil {
+		t.Fatalf("parse relative child: %v", err)
+	}
+	if want := filepath.Join(wd, "child"); rel.Cwd != want {
+		t.Fatalf("relative child cwd=%q want %q", rel.Cwd, want)
+	}
+	// Absolute paths (and explicit Windows drive paths in cross-platform tests)
+	// are preserved verbatim.
+	if abs, err := parseJobListRequest([]string{"--cwd", wd}, &globalOpts{}); err != nil || abs.Cwd != wd {
+		t.Fatalf("absolute cwd: err=%v cwd=%q want %q", err, abs.Cwd, wd)
+	}
+	if win, err := parseJobListRequest([]string{"--cwd", `C:\work\a`}, &globalOpts{}); err != nil || win.Cwd != `C:\work\a` {
+		t.Fatalf("windows drive cwd: err=%v cwd=%q", err, win.Cwd)
+	}
+	// Empty stays empty (no implicit cwd filter).
+	if none, err := parseJobListRequest(nil, &globalOpts{}); err != nil || none.Cwd != "" {
+		t.Fatalf("empty cwd: err=%v cwd=%q", err, none.Cwd)
 	}
 }
 
