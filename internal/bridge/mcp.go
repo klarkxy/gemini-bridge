@@ -249,20 +249,30 @@ func canonicalSchema(raw any) (json.RawMessage, map[string]any, string) {
 func canonicalSchemaInfo(raw any) (rawJSON json.RawMessage, schemaMap map[string]any, hash, invalidErr string) {
 	b, err := json.Marshal(raw)
 	if err != nil {
+		// The %#v fallback is only used to derive a stable change-detection
+		// hash. It is NOT valid JSON, so it must never be returned as
+		// json.RawMessage: encoding/json would then fail to marshal the whole
+		// snapshot / DTO / gb help response.
 		b = []byte(fmt.Sprintf("%#v", raw))
+		if len(b) == 0 {
+			b = []byte("null")
+		}
+		sum := sha256.Sum256(b)
+		return nil, nil, hex.EncodeToString(sum[:]), "cannot marshal input schema: " + err.Error()
 	}
 	if len(b) == 0 {
 		b = []byte("null")
 	}
 	sum := sha256.Sum256(b)
 	hash = hex.EncodeToString(sum[:])
-	rawJSON = append(json.RawMessage(nil), b...)
-	if err != nil {
-		return rawJSON, nil, hash, "cannot marshal input schema: " + err.Error()
-	}
 	if len(b) > mcpMaxSchemaBytes {
-		return rawJSON, nil, hash, fmt.Sprintf("input schema exceeds %d bytes", mcpMaxSchemaBytes)
+		// Keep the real-byte hash for change detection and quarantine, but do
+		// not expose oversized raw bytes through DTOs/help responses: a >1 MiB
+		// schema would otherwise exceed MaxResponseBytes and break
+		// status / mcp.list / gb help entirely.
+		return nil, nil, hash, fmt.Sprintf("input schema exceeds %d bytes", mcpMaxSchemaBytes)
 	}
+	rawJSON = append(json.RawMessage(nil), b...)
 	if string(b) == "null" {
 		return rawJSON, nil, hash, "input schema is null or missing"
 	}
@@ -274,6 +284,32 @@ func canonicalSchemaInfo(raw any) (rawJSON json.RawMessage, schemaMap map[string
 		return rawJSON, nil, hash, verr
 	}
 	return rawJSON, m, hash, ""
+}
+
+// mcpToolInfoFromSDK converts one discovered SDK tool into the internal
+// MCPToolInfo. It returns ok=false for unnamed/oversized-name tools. Invalid or
+// oversized schemas are quarantined (SchemaInvalid + SchemaChanged, no
+// InputSchema) and never expose non-JSON bytes.
+func mcpToolInfoFromSDK(t *mcp.Tool) (MCPToolInfo, bool) {
+	if t == nil || t.Name == "" || len(t.Name) > 128 {
+		return MCPToolInfo{}, false
+	}
+	raw, schemaMap, hash, invalidErr := canonicalSchemaInfo(t.InputSchema)
+	info := MCPToolInfo{
+		Name:        t.Name,
+		Title:       t.Title,
+		Description: t.Description,
+		SchemaRaw:   raw,
+		SchemaHash:  hash,
+		InputSchema: schemaMap,
+	}
+	if invalidErr != "" {
+		info.SchemaInvalid = true
+		info.SchemaError = invalidErr
+		info.SchemaChanged = true // permanent quarantine; policy guard denies
+		info.InputSchema = nil
+	}
+	return info, true
 }
 
 func validateMCPSchemaShape(m map[string]any) string {
@@ -431,29 +467,15 @@ func (m *MCPManager) refresh(ctx context.Context, target MCPServerTarget, prepar
 		cursor = res.NextCursor
 	}
 	for _, t := range all {
-		if t == nil || t.Name == "" || len(t.Name) > 128 {
+		info, ok := mcpToolInfoFromSDK(t)
+		if !ok {
 			continue
 		}
-		if _, dup := rt.tools[t.Name]; dup {
+		if _, dup := rt.tools[info.Name]; dup {
 			continue
 		}
-		raw, schemaMap, hash, invalidErr := canonicalSchemaInfo(t.InputSchema)
-		info := MCPToolInfo{
-			Name:        t.Name,
-			Title:       t.Title,
-			Description: t.Description,
-			SchemaRaw:   raw,
-			SchemaHash:  hash,
-			InputSchema: schemaMap,
-		}
-		if invalidErr != "" {
-			info.SchemaInvalid = true
-			info.SchemaError = invalidErr
-			info.SchemaChanged = true // permanent quarantine; policy guard denies
-			info.InputSchema = nil
-		}
-		rt.tools[t.Name] = info
-		rt.order = append(rt.order, t.Name)
+		rt.tools[info.Name] = info
+		rt.order = append(rt.order, info.Name)
 	}
 	rt.connected = true
 	rt.lastRefresh = time.Now()

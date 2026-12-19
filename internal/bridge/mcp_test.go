@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -577,11 +578,14 @@ func TestR5OversizedAndInvalidSchemasQuarantined(t *testing.T) {
 			if !big1.SchemaInvalid || !big1.SchemaChanged || big1.SchemaError == "" || big1.InputSchema != nil {
 				t.Fatalf("oversized schema must be quarantined: %+v", big1)
 			}
-			if len(big1.SchemaRaw) <= mcpMaxSchemaBytes {
-				t.Fatalf("oversized raw schema was truncated: %d bytes", len(big1.SchemaRaw))
+			if len(big1.SchemaRaw) != 0 {
+				t.Fatalf("oversized raw schema must not be exposed: %d bytes", len(big1.SchemaRaw))
 			}
-			if big1.SchemaHash != testSHA256Hex(big1.SchemaRaw) || big1.SchemaHash == emptyHash {
-				t.Fatalf("oversized schema hash must cover real bytes: hash=%s raw=%d", big1.SchemaHash, len(big1.SchemaRaw))
+			if !strings.Contains(big1.SchemaError, "exceeds") {
+				t.Fatalf("oversized schema error must mention the limit: %q", big1.SchemaError)
+			}
+			if big1.SchemaHash == "" || big1.SchemaHash == emptyHash {
+				t.Fatalf("oversized schema hash must cover real bytes: hash=%s", big1.SchemaHash)
 			}
 			bad1 := tools1["badschema"]
 			if !bad1.SchemaInvalid || !bad1.SchemaChanged || bad1.SchemaError == "" || bad1.InputSchema != nil {
@@ -691,15 +695,29 @@ func TestR5ServiceQuarantineAndSchemaChangeRevocation(t *testing.T) {
 		if !d.SchemaChanged || d.Policy != PolicyDeny {
 			t.Fatalf("quarantined tool must be denied and flagged: %+v", d)
 		}
-		if string(d.Schema) == "{}" || string(d.Schema) == "null" || len(d.Schema) == 0 {
-			t.Fatalf("quarantined tool schema must keep real bytes: %q", string(d.Schema))
-		}
-		if d.SchemaHash != testSHA256Hex(d.Schema) {
-			t.Fatalf("DTO schema hash mismatch: %+v", d)
+		if d.SchemaHash == "" || d.SchemaHash == testSHA256Hex([]byte("{}")) {
+			t.Fatalf("quarantined tool hash collapsed: %+v", d)
 		}
 	}
-	if len(bigDTO.Schema) <= mcpMaxSchemaBytes || bigDTO.SchemaHash == testSHA256Hex([]byte("{}")) {
-		t.Fatalf("oversized DTO schema/hash collapsed: len=%d hash=%s", len(bigDTO.Schema), bigDTO.SchemaHash)
+	// Structurally invalid but small schema keeps its valid JSON bytes.
+	if string(badDTO.Schema) == "{}" || string(badDTO.Schema) == "null" || len(badDTO.Schema) == 0 {
+		t.Fatalf("invalid-schema tool must keep real valid JSON bytes: %q", string(badDTO.Schema))
+	}
+	if badDTO.SchemaHash != testSHA256Hex(badDTO.Schema) {
+		t.Fatalf("invalid-schema DTO hash mismatch: %+v", badDTO)
+	}
+	// Oversized schema keeps its real-byte hash but exposes no raw bytes, so
+	// status / mcp.list / gb help responses stay serializable and bounded.
+	if len(bigDTO.Schema) != 0 {
+		t.Fatalf("oversized DTO schema must not expose raw bytes: len=%d", len(bigDTO.Schema))
+	}
+	if bigDTO.SchemaHash == "" || bigDTO.SchemaHash == testSHA256Hex([]byte("{}")) {
+		t.Fatalf("oversized DTO hash collapsed: %+v", bigDTO)
+	}
+	if b, jerr := json.Marshal(dto); jerr != nil {
+		t.Fatalf("DTO with quarantined tools must marshal: %v", jerr)
+	} else if len(b) > MaxResponseBytes {
+		t.Fatalf("DTO response exceeds MaxResponseBytes: %d", len(b))
 	}
 	for _, name := range []string{"echo", "big", "badschema"} {
 		if err := svc.SetMCPToolPolicy("testsrv", name, PolicyAllow); err != nil {
@@ -1037,4 +1055,328 @@ func TestR6RefreshMCPRevocationSaveFailureFailsClosed(t *testing.T) {
 	if resp.ErrorCode != ErrCodeMCPSchemaChanged && resp.ErrorCode != ErrCodeMCPToolDenied {
 		t.Fatalf("unexpected denial code after save failure: %+v", resp)
 	}
+}
+
+func TestR5MarshalFailureQuarantinesWithoutInvalidRawJSON(t *testing.T) {
+	// Direct canonicalSchemaInfo marshal failure: hash from the %#v fallback,
+	// but rawJSON must be nil (the fallback is not valid JSON).
+	raw, m, hash, invalidErr := canonicalSchemaInfo(map[string]any{"ch": make(chan int)})
+	if raw != nil || m != nil || hash == "" || invalidErr == "" || !strings.Contains(invalidErr, "cannot marshal") {
+		t.Fatalf("marshal failure branch: raw=%v map=%v hash=%q err=%q", raw, m, hash, invalidErr)
+	}
+	info, ok := mcpToolInfoFromSDK(&mcp.Tool{Name: "badmarshal", InputSchema: map[string]any{"ch": make(chan int)}})
+	if !ok || !info.SchemaInvalid || !info.SchemaChanged || info.SchemaRaw != nil || info.SchemaHash == "" || !strings.Contains(info.SchemaError, "cannot marshal") {
+		t.Fatalf("marshal-failed tool must be quarantined with nil raw schema: %+v", info)
+	}
+	if b, jerr := json.Marshal(info); jerr != nil || len(b) == 0 {
+		t.Fatalf("quarantined MCPToolInfo must marshal: %v", jerr)
+	}
+
+	mgr := NewMCPManager()
+	defer mgr.CloseAll()
+	mgr.mu.Lock()
+	mgr.servers["inj"] = &mcpRuntime{
+		tools:     map[string]MCPToolInfo{"badmarshal": info},
+		order:     []string{"badmarshal"},
+		connected: true,
+	}
+	mgr.mu.Unlock()
+	tools, connected, _ := mgr.Snapshot("inj")
+	if !connected || len(tools) != 1 || tools[0].Name != "badmarshal" {
+		t.Fatalf("snapshot after marshal failure: connected=%v tools=%+v", connected, tools)
+	}
+
+	svc, _, _ := openTestService(t, nil)
+	if _, err := svc.AddMCPServer(MCPAddRequest{ID: "inj", Transport: "stdio", Executable: os.Args[0]}); err != nil {
+		t.Fatalf("add mcp server: %v", err)
+	}
+	svc.mcp.mu.Lock()
+	svc.mcp.servers["inj"] = &mcpRuntime{
+		tools:     map[string]MCPToolInfo{"badmarshal": info},
+		order:     []string{"badmarshal"},
+		connected: true,
+	}
+	svc.mcp.mu.Unlock()
+	snap := svc.Snapshot()
+	b, jerr := json.Marshal(snap)
+	if jerr != nil {
+		t.Fatalf("service snapshot with marshal-failed schema must serialize: %v", jerr)
+	}
+	if len(b) == 0 || len(b) > MaxResponseBytes {
+		t.Fatalf("snapshot size unexpected: %d", len(b))
+	}
+	var found *MCPToolDTO
+	for si := range snap.MCPServers {
+		for ti := range snap.MCPServers[si].Tools {
+			if snap.MCPServers[si].Tools[ti].Name == "badmarshal" {
+				found = &snap.MCPServers[si].Tools[ti]
+			}
+		}
+	}
+	if found == nil || !found.SchemaChanged || found.Policy != PolicyDeny || len(found.Schema) != 0 || found.SchemaHash != info.SchemaHash {
+		t.Fatalf("quarantined tool DTO mismatch: %+v", found)
+	}
+	adminB := encodeAdminResponse(&AdminResponse{Version: ProtocolVersion, OK: true, Status: &snap})
+	if len(adminB) == 0 || len(adminB) > MaxResponseBytes || !json.Valid(bytes.TrimSpace(adminB)) {
+		t.Fatalf("admin response with marshal-failed schema invalid: len=%d", len(adminB))
+	}
+	helpB, herr := json.Marshal(HelpInfo{
+		Kind: "mcp", Server: "inj", MCPTool: "badmarshal", Tool: "inj.badmarshal",
+		Description: "desc", Policy: PolicyDeny,
+		Schema: append(json.RawMessage(nil), info.SchemaRaw...),
+	})
+	if herr != nil || len(helpB) == 0 || !json.Valid(helpB) {
+		t.Fatalf("help info marshal: %v", herr)
+	}
+}
+
+func TestR5OversizedSchemaResponseBudget(t *testing.T) {
+	hugeRaw := map[string]any{
+		"type":        "object",
+		"description": strings.Repeat("z", 1100*1024),
+		"properties":  map[string]any{"a": map[string]any{"type": "string"}},
+		"required":    []any{"a"},
+	}
+	expectedBytes, merr := json.Marshal(hugeRaw)
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	wantHash := testSHA256Hex(expectedBytes)
+	raw, schemaMap, hash, invalidErr := canonicalSchemaInfo(hugeRaw)
+	if raw != nil || schemaMap != nil || hash != wantHash || !strings.Contains(invalidErr, "exceeds") {
+		t.Fatalf("oversized canonical schema: raw=%d hash=%s want=%s err=%q", len(raw), hash, wantHash, invalidErr)
+	}
+	if hash == testSHA256Hex([]byte("{}")) {
+		t.Fatal("oversized schema hash collapsed to sha256({})")
+	}
+	info, ok := mcpToolInfoFromSDK(&mcp.Tool{Name: "huge", InputSchema: hugeRaw})
+	if !ok || !info.SchemaInvalid || !info.SchemaChanged || len(info.SchemaRaw) != 0 || info.SchemaHash != wantHash {
+		t.Fatalf("oversized tool info mismatch: %+v", info)
+	}
+
+	svc, _, _ := openTestService(t, nil)
+	if _, err := svc.AddMCPServer(MCPAddRequest{ID: "huge", Transport: "stdio", Executable: os.Args[0]}); err != nil {
+		t.Fatalf("add mcp server: %v", err)
+	}
+	svc.mcp.mu.Lock()
+	svc.mcp.servers["huge"] = &mcpRuntime{
+		tools:     map[string]MCPToolInfo{"huge": info},
+		order:     []string{"huge"},
+		connected: true,
+	}
+	svc.mcp.mu.Unlock()
+	snap := svc.Snapshot()
+	b, jerr := json.Marshal(snap)
+	if jerr != nil || len(b) > MaxResponseBytes {
+		t.Fatalf("status snapshot with >1MiB schema: err=%v size=%d", jerr, len(b))
+	}
+	// Direct HelpInfo payload for the tool stays small as well.
+	helpB, herr := json.Marshal(HelpInfo{
+		Kind: "mcp", Server: "huge", MCPTool: "huge", Tool: "huge.huge",
+		Policy: PolicyDeny, Schema: append(json.RawMessage(nil), info.SchemaRaw...),
+	})
+	if herr != nil || len(helpB) > 64*1024 {
+		t.Fatalf("help info with oversized schema: err=%v size=%d", herr, len(helpB))
+	}
+	// Even several oversized tools in one server must fit under MaxResponseBytes.
+	info2, _ := mcpToolInfoFromSDK(&mcp.Tool{Name: "huge2", InputSchema: map[string]any{
+		"type": "object", "description": strings.Repeat("w", 1100*1024),
+	}})
+	svc.mcp.mu.Lock()
+	svc.mcp.servers["huge"].tools["huge2"] = info2
+	svc.mcp.servers["huge"].order = append(svc.mcp.servers["huge"].order, "huge2")
+	svc.mcp.mu.Unlock()
+	snap2 := svc.Snapshot()
+	b2, jerr2 := json.Marshal(snap2)
+	if jerr2 != nil || len(b2) > MaxResponseBytes {
+		t.Fatalf("status snapshot with two oversized schemas: err=%v size=%d", jerr2, len(b2))
+	}
+	resp := encodeAdminResponse(&AdminResponse{Version: ProtocolVersion, OK: true, Status: &snap2})
+	if len(resp) == 0 || len(resp) > MaxResponseBytes || !json.Valid(bytes.TrimSpace(resp)) {
+		t.Fatalf("admin response with oversized schemas: len=%d", len(resp))
+	}
+}
+
+func newMCPDisabledTestService(t *testing.T, piddir, mode string) *Service {
+	t.Helper()
+	root := t.TempDir()
+	configPath := testConfigPath(t, func(c *Config) {
+		c.Armed = true
+		c.Workspace = WorkspaceConfig{Roots: []string{root}, Default: root}
+		c.Limits.ExecutionTimeoutSecs = 15
+		c.Limits.ReviewTimeoutSecs = 60
+	})
+	svc, err := Open(Options{ConfigPath: configPath, InstallDir: filepath.Join(filepath.Dir(configPath), "install"), verifier: &FakeVerifier{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { svc.Stop() })
+	_ = svc.SetSecret("mcp-helper", "1")
+	_ = svc.SetSecret("mcp-mode", mode)
+	envRefs := map[string]string{"GB_TEST_MCP_HELPER": "mcp-helper", "GB_TEST_MCP_MODE": "mcp-mode"}
+	if piddir != "" {
+		_ = svc.SetSecret("mcp-piddir", piddir)
+		envRefs["GB_TEST_MCP_PIDDIR"] = "mcp-piddir"
+	}
+	if _, err := svc.AddMCPServer(MCPAddRequest{
+		ID: "testsrv", Transport: "stdio", Executable: os.Args[0],
+		Args:    []string{"-test.run=^TestMCPHelperProcess$"},
+		EnvRefs: envRefs,
+	}); err != nil {
+		t.Fatalf("add mcp server: %v", err)
+	}
+	return svc
+}
+
+func TestR6RefreshMCPDisabledEntryAndPrepare(t *testing.T) {
+	piddir := t.TempDir()
+	svc := newMCPDisabledTestService(t, piddir, "v1")
+
+	// Entry guard: refreshing a disabled server must fail before connecting or
+	// spawning a stdio helper.
+	if _, err := svc.RefreshMCP("testsrv"); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("refresh of disabled server must fail: %v", err)
+	}
+	if countPrefixedFiles(piddir, "started-") != 0 {
+		t.Fatal("disabled server refresh spawned a stdio helper")
+	}
+
+	// Prepare guard: the same check is enforced inside mutateConfig (under the
+	// config mutation lock) because Enabled may flip after the entry check.
+	_, perr := svc.mcpRefreshPrepare("testsrv", MCPRefreshResult{Tools: []MCPToolInfo{
+		{Name: "echo", SchemaHash: "h1", InputSchema: map[string]any{"type": "object"}},
+	}})
+	if perr == nil || !strings.Contains(perr.Error(), "disabled") {
+		t.Fatalf("prepare must reject a disabled server: %v", perr)
+	}
+	cfg := svc.currentConfig()
+	if len(cfg.MCPServers) != 1 || len(cfg.MCPServers[0].Tools) != 0 {
+		t.Fatalf("disabled prepare must not mutate server tools: %+v", cfg.MCPServers[0].Tools)
+	}
+
+	// Enabled prepare succeeds and tightens new tools to deny.
+	if err := svc.mutateConfig(func(c *Config) error {
+		for i := range c.MCPServers {
+			if c.MCPServers[i].ID == "testsrv" {
+				c.MCPServers[i].Enabled = true
+			}
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatalf("enable config flag: %v", err)
+	}
+	if _, err := svc.mcpRefreshPrepare("testsrv", MCPRefreshResult{Tools: []MCPToolInfo{
+		{Name: "echo", SchemaHash: "h1", InputSchema: map[string]any{"type": "object"}},
+	}}); err != nil {
+		t.Fatalf("prepare while enabled: %v", err)
+	}
+	// Admin disable path: prepare must now fail and leave existing rules alone.
+	if _, err := svc.SetMCPEnabled("testsrv", false); err != nil {
+		t.Fatalf("disable server: %v", err)
+	}
+	_, perr = svc.mcpRefreshPrepare("testsrv", MCPRefreshResult{Tools: []MCPToolInfo{
+		{Name: "echo", SchemaHash: "h2", InputSchema: map[string]any{"type": "object"}},
+		{Name: "newtool", SchemaHash: "h3", InputSchema: map[string]any{"type": "object"}},
+	}})
+	if perr == nil || !strings.Contains(perr.Error(), "disabled") {
+		t.Fatalf("prepare after disable must fail: %v", perr)
+	}
+	cfg = svc.currentConfig()
+	if len(cfg.MCPServers[0].Tools) != 1 || cfg.MCPServers[0].Tools[0].Name != "echo" {
+		t.Fatalf("disabled prepare must not publish new tool rules: %+v", cfg.MCPServers[0].Tools)
+	}
+	svc.mcp.mu.Lock()
+	pending, servers := len(svc.mcp.pending), len(svc.mcp.servers)
+	svc.mcp.mu.Unlock()
+	if pending != 0 || servers != 0 {
+		t.Fatalf("disabled prepare left runtime state: pending=%d servers=%d", pending, servers)
+	}
+}
+
+func TestR6RefreshMCPDisabledRaceDoesNotPublish(t *testing.T) {
+	piddir := t.TempDir()
+	svc := newMCPDisabledTestService(t, piddir, "v1")
+	// Give the helper a slow startup so R1 holds the per-server refresh lock.
+	_ = svc.SetSecret("mcp-mode", "v1")
+	// Enable via config flag so this test controls every refresh call.
+	if err := svc.mutateConfig(func(c *Config) error {
+		for i := range c.MCPServers {
+			if c.MCPServers[i].ID == "testsrv" {
+				c.MCPServers[i].Enabled = true
+			}
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatalf("enable config flag: %v", err)
+	}
+	// Slow down helper startup for this server by adding GB_TEST_MCP_DELAY_MS.
+	if err := svc.SetSecret("mcp-delay", "1200"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.mutateConfig(func(c *Config) error {
+		for i := range c.MCPServers {
+			if c.MCPServers[i].ID == "testsrv" {
+				if c.MCPServers[i].EnvRefs == nil {
+					c.MCPServers[i].EnvRefs = map[string]string{}
+				}
+				c.MCPServers[i].EnvRefs["GB_TEST_MCP_DELAY_MS"] = "mcp-delay"
+			}
+		}
+		return nil
+	}, false); err != nil {
+		t.Fatalf("add delay env ref: %v", err)
+	}
+
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := svc.RefreshMCP("testsrv")
+		done1 <- err
+	}()
+	waitPrefixedFileCount(t, piddir, "started-", 1, 15*time.Second)
+	// R2 passes the entry Enabled check while the config is still enabled and
+	// then blocks on the per-server refresh lock held by R1.
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := svc.RefreshMCP("testsrv")
+		done2 <- err
+	}()
+	time.Sleep(250 * time.Millisecond)
+	if _, err := svc.SetMCPEnabled("testsrv", false); err != nil {
+		t.Fatalf("disable server while refreshing: %v", err)
+	}
+	waitDone := func(ch chan error, name string) error {
+		select {
+		case err := <-ch:
+			return err
+		case <-time.After(45 * time.Second):
+			t.Fatalf("%s did not finish", name)
+			return nil
+		}
+	}
+	err1 := waitDone(done1, "R1")
+	err2 := waitDone(done2, "R2")
+	if err1 == nil || err2 == nil {
+		t.Fatalf("refresh of disabled server must fail: R1=%v R2=%v", err1, err2)
+	}
+	// No live runtime, no pending candidate, no live stdio helper.
+	tools, connected, _ := svc.mcp.Snapshot("testsrv")
+	if connected || len(tools) != 0 {
+		t.Fatalf("disabled server refresh published runtime: connected=%v tools=%d", connected, len(tools))
+	}
+	svc.mcp.mu.Lock()
+	pending := len(svc.mcp.pending)
+	var liveSessions int
+	for _, rt := range svc.mcp.servers {
+		if rt != nil && rt.connected && rt.session != nil {
+			liveSessions++
+		}
+	}
+	svc.mcp.mu.Unlock()
+	if pending != 0 || liveSessions != 0 {
+		t.Fatalf("disabled refresh left live state: pending=%d liveSessions=%d", pending, liveSessions)
+	}
+	if cfg := svc.currentConfig(); cfg.MCPServers[0].Enabled {
+		t.Fatal("server must remain disabled")
+	}
+	waitPrefixedFileCount(t, piddir, "alive-", 0, 20*time.Second)
 }
