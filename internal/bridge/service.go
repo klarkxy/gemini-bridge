@@ -1897,7 +1897,7 @@ func (s *Service) runJob(ctx context.Context, spec JobSpec, appendOut func(strea
 		if spec.Executable == "" {
 			return RunResult{ErrCode: ErrCodeExecFailed, ErrMsg: "tool executable is not registered"}
 		}
-		return runCLIProcess(ctx, spec.Executable, spec.Argv, spec.Cwd, appendOut)
+		return runCLIProcessWithEnv(ctx, spec.Executable, spec.Argv, spec.Cwd, s.cliChildEnv(spec.Tool), appendOut)
 	}
 }
 

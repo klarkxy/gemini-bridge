@@ -2,7 +2,10 @@ package bridge
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,6 +50,47 @@ func TestCLIHelperProcess(t *testing.T) {
 		writeOut(strings.Repeat(tok, n))
 	case "env":
 		writeOut("token=" + os.Getenv("GEMINI_BRIDGE_TOKEN") + "\n")
+	case "envlist":
+		for _, n := range args[1:] {
+			writeOut(n + "=" + os.Getenv(n) + "\n")
+		}
+	case "probeenv":
+		// Writes selected env values to a file, then emits valid --help text
+		// so probeHelp can be exercised without a real external CLI.
+		if len(args) >= 2 {
+			var b strings.Builder
+			for _, n := range []string{"HTTP_PROXY", "MY_EXTRA", "GIT_TERMINAL_PROMPT", "GH_PROMPT_DISABLED", "GB_PROBE", "GEMINI_BRIDGE_TOKEN", "GOCACHE"} {
+				fmt.Fprintf(&b, "%s=%s\n", n, os.Getenv(n))
+			}
+			_ = os.WriteFile(args[1], []byte(b.String()), 0o600)
+		}
+		writeOut("Usage: probe\n")
+	case "pidfile":
+		if len(args) >= 3 {
+			_ = os.WriteFile(args[1], []byte(strconv.Itoa(os.Getpid())), 0o600)
+			ms, _ := strconv.Atoi(args[2])
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
+	case "tree":
+		// Root of a three-level process tree: root -> childtree 1 -> childtree 2.
+		if len(args) >= 2 {
+			dir := args[1]
+			_ = os.WriteFile(filepath.Join(dir, "root.pid"), []byte(strconv.Itoa(os.Getpid())), 0o600)
+			child := exec.Command(os.Args[0], "-test.run=^TestCLIHelperProcess$", "--", "childtree", dir, "1")
+			_ = child.Start()
+			time.Sleep(30 * time.Second)
+		}
+	case "childtree":
+		if len(args) >= 3 {
+			dir := args[1]
+			depth, _ := strconv.Atoi(args[2])
+			_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("child%d.pid", depth)), []byte(strconv.Itoa(os.Getpid())), 0o600)
+			if depth < 2 {
+				next := exec.Command(os.Args[0], "-test.run=^TestCLIHelperProcess$", "--", "childtree", dir, strconv.Itoa(depth+1))
+				_ = next.Start()
+			}
+			time.Sleep(30 * time.Second)
+		}
 	default:
 		writeOut("unknown\n")
 	}
