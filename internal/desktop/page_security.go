@@ -65,7 +65,30 @@ func (a *App) renderSecurityPage(c *ui.Context, snap bridge.Snapshot) {
 							a.secInfoChip(c, "sec-identity", "程序身份", short, colViolet, false)
 						}
 					})
-					if auth.ClientIdentityState == "changed" || auth.ClientIdentityState == "missing" {
+					if len(auth.Clients) > 0 {
+						ui.Text(c, fmt.Sprintf("已登记客户端槽位（%d）：每个槽位独立校验精确路径、宿主用户与实时程序身份；同一宿主账号下的槽位共享数据凭证与任务可见范围。", len(auth.Clients))).
+							FontSize(10.5).LineHeight(1.35).TextColor(colTextMuted)
+						ui.Column(c).Gap(4).Children(func() {
+							for i, cl := range auth.Clients {
+								slot := cl
+								label, bg, fg := clientIdentityBadge(slot.IdentityState)
+								tokLabel := "gb.token 未部署"
+								tokBg, tokFg := colSurface, colTextSec
+								if slot.TokenDeployed {
+									tokLabel = "gb.token 已部署"
+									tokBg, tokFg = colEmeraldBg, colEmeraldText
+								}
+								ui.Row(c.Key(fmt.Sprintf("sec-slot-%d", i))).
+									AlignItems(ui.Center).Gap(7).Padding(5, 8).Radius(6).
+									Background(colCodeBg).Border(1, colBorder).Children(func() {
+									ui.Text(c, slot.Path).FontSize(10.5).Font("monospace").TextColor(colTextBody).Selectable().Grow(1)
+									tinyBadge(c, label, bg, fg)
+									tinyBadge(c, tokLabel, tokBg, tokFg)
+								})
+							}
+						})
+					}
+					if auth.ClientIdentityState == "changed" || auth.ClientIdentityState == "missing" || auth.ClientIdentityState == "unrecorded" {
 						infoBanner(c, colAmberBg, colAmberBorder, colAmberText, icoAlert, "已记录的 gb.exe 程序身份与磁盘文件不一致或文件缺失：请重新扫描/安装客户端，否则数据管道会拒绝调用方。")
 					}
 					if installBusy {
@@ -193,6 +216,8 @@ func clientIdentityBadge(state string) (label string, bg, fg ui.Color) {
 		return "身份已变更", colAmberBg, colAmberText
 	case "missing":
 		return "客户端缺失", colDangerBg, colDangerText
+	case "unrecorded":
+		return "身份未记录", colAmberBg, colAmberText
 	case "unconfigured":
 		return "未配置", colSurface, colTextSec
 	default:

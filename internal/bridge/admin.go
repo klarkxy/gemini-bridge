@@ -43,6 +43,7 @@ type AdminParams struct {
 	Ref            string            `json:"ref,omitempty"`
 	Value          string            `json:"value,omitempty"`
 	Limit          int               `json:"limit,omitempty"`
+	Slot           string            `json:"slot,omitempty"`
 }
 
 // AdminResponse is the admin-plane response. It carries redacted DTOs; the
@@ -66,6 +67,7 @@ type AdminResponse struct {
 	Job           *JobDTO        `json:"job,omitempty"`
 	Jobs          []JobDTO       `json:"jobs,omitempty"`
 	Audit         []AuditEntry   `json:"audit,omitempty"`
+	Doctor        *DoctorDTO     `json:"doctor,omitempty"`
 	InstalledPath string         `json:"installed_path,omitempty"`
 	TokenPath     string         `json:"token_path,omitempty"`
 }
@@ -77,7 +79,7 @@ var adminActionFields = map[string]bool{
 	"mcp.list": true, "mcp.add": true, "mcp.remove": true, "mcp.enable": true, "mcp.disable": true,
 	"mcp.refresh": true, "mcp.set-policy": true, "secret.set": true,
 	"workspace.list": true, "workspace.add": true, "workspace.remove": true, "workspace.set-default": true,
-	"auth.status": true, "auth.rotate": true, "auth.set-strict": true,
+	"auth.status": true, "auth.rotate": true, "auth.set-strict": true, "doctor": true,
 	"job.list": true, "job.cancel": true, "audit.list": true,
 }
 
@@ -197,9 +199,9 @@ func (s *Service) handleAdminRequest(ctx context.Context, raw []byte) *AdminResp
 		s.recordAuthFailure("ADMIN "+req.Action, "admin-pipe")
 		return adminError(ErrCodeUnauthorized, "unauthorized: valid admin api_key is required")
 	}
-	if s.Fault() != "" {
-		return adminError(ErrCodeServerFault, s.Fault())
-	}
+	// Fault-state policy is enforced centrally by ExecuteAdminAction so that
+	// authenticated diagnostic reads (status / auth.status) stay reachable over
+	// the admin pipe while mutating actions are still rejected.
 	params := &AdminParams{}
 	if len(req.Params) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(req.Params))
@@ -261,7 +263,7 @@ func (s *Service) ExecuteAdminAction(action string, p *AdminParams) *AdminRespon
 		r.Message = "shutdown requested"
 		return r
 	case "install":
-		dto, err := s.InstallClient(p.Strict)
+		dto, installedPath, err := s.InstallClientSlot(p.Strict, p.Slot)
 		if err != nil {
 			r := adminErrFrom(err)
 			r.Auth = &dto
@@ -269,8 +271,8 @@ func (s *Service) ExecuteAdminAction(action string, p *AdminParams) *AdminRespon
 		}
 		r := ok()
 		r.Auth = &dto
-		r.InstalledPath = dto.ClientPath
-		r.TokenPath = dto.TokenPath
+		r.InstalledPath = installedPath
+		r.TokenPath = TokenFilePath(filepath.Dir(installedPath))
 		if p.Strict {
 			// The new token is available to the caller via auth status/rotate;
 			// install --strict rotates the token without printing it here.
@@ -445,6 +447,16 @@ func (s *Service) ExecuteAdminAction(action string, p *AdminParams) *AdminRespon
 		r := ok()
 		r.Auth = &dto
 		r.Token = tok
+		return r
+	case "doctor":
+		report := s.Doctor()
+		if !report.OK {
+			r := adminError("doctor_failed", "one or more registered client slots failed checks")
+			r.Doctor = &report
+			return r
+		}
+		r := ok()
+		r.Doctor = &report
 		return r
 	case "job.list":
 		limit := p.Limit

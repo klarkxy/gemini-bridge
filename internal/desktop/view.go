@@ -18,10 +18,7 @@ func (a *App) view(c *ui.Context) {
 		c.Toast(msg)
 	}
 
-	var snap bridge.Snapshot
-	if a.svc != nil {
-		snap = a.svc.Snapshot()
-	}
+	snap := a.snapshot()
 
 	// Escape closes inline confirmations.
 	if a.confirmKey != "" && !c.FocusTakesText() && c.Shortcut(0, ui.KeyEscape) {

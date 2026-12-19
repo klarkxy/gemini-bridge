@@ -42,8 +42,12 @@ func TestInstallClientTokenDeployAndStrictMode(t *testing.T) {
 		t.Fatalf("exe ACL missing AppContainer SID: has=%v err=%v", has, aerr)
 	}
 	cfg := svc.currentConfig()
-	if cfg.Auth.ClientPath != filepath.Join(installDir, GBExeName) || cfg.Auth.ClientIdentity == "" {
-		t.Fatalf("client path/identity not recorded: %+v", cfg.Auth)
+	if len(cfg.Auth.Clients) != 1 {
+		t.Fatalf("expected one registered client slot: %+v", cfg.Auth)
+	}
+	slot := cfg.Auth.Clients[0]
+	if !strings.EqualFold(slot.Path, filepath.Join(installDir, GBExeName)) || slot.Identity == "" {
+		t.Fatalf("client path/identity not recorded: %+v", cfg.Auth.Clients)
 	}
 
 	if _, err := svc.InstallClient(false); err != nil {

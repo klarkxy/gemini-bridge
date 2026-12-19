@@ -87,6 +87,9 @@ func defaultMCPForm() mcpAddForm {
 type App struct {
 	svc   *bridge.Service
 	theme *ui.Theme
+	// initialFault is surfaced in the top fault banner when the service could
+	// not be opened (bridge.Open error), even if no Service snapshot is available.
+	initialFault string
 
 	// mu guards busy/pendingToasts shared with background goroutines.
 	mu            sync.Mutex
@@ -168,8 +171,15 @@ type App struct {
 
 // New builds the desktop application bound to a real bridge Service.
 func New(svc *bridge.Service) *App {
+	return NewWithFault(svc, "")
+}
+
+// NewWithFault builds the app and records the bridge.Open error as the initial
+// fault so startup failures are shown in the top fault banner immediately.
+func NewWithFault(svc *bridge.Service, initialFault string) *App {
 	a := &App{
 		svc:               svc,
+		initialFault:      strings.TrimSpace(initialFault),
 		theme:             buildAppTheme(),
 		busy:              map[string]bool{},
 		page:              pageTasks,
@@ -196,6 +206,19 @@ func New(svc *bridge.Service) *App {
 		})
 	}
 	return a
+}
+
+// snapshot resolves the service snapshot, falling back to the initial open
+// fault when the service itself has no fault message (or is nil).
+func (a *App) snapshot() bridge.Snapshot {
+	var snap bridge.Snapshot
+	if a.svc != nil {
+		snap = a.svc.Snapshot()
+	}
+	if snap.Fault == "" && a.initialFault != "" {
+		snap.Fault = a.initialFault
+	}
+	return snap
 }
 
 // Hooks run on arbitrary goroutines and are marshalled onto the UI thread.

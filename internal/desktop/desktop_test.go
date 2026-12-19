@@ -796,3 +796,63 @@ func TestJobStatusesRenderWithoutPanic(t *testing.T) {
 	// Drop stale output cache entries created for synthetic jobs.
 	app.jobOutputs = map[string]*jobOutputCache{}
 }
+
+func TestInitialOpenFaultShownInBanner(t *testing.T) {
+	// bridge.Open failure: even without a live service the open error must be
+	// surfaced in the top fault banner and chrome title.
+	app := NewWithFault(nil, "config is corrupt: invalid JSON")
+	app.page = pageTasks
+	snap := app.snapshot()
+	if snap.Fault != "config is corrupt: invalid JSON" {
+		t.Fatalf("initial open fault missing from snapshot: %q", snap.Fault)
+	}
+	if chrome := computeChrome(snap); chrome.Title != "gemini-bridge · 故障" {
+		t.Fatalf("fault title = %q", chrome.Title)
+	}
+	renderApp(t, app, "initial_open_fault", "")
+
+	// A healthy service plus an open error still surfaces the fallback fault.
+	svc, _, _ := newTestService(t)
+	appFallback := NewWithFault(svc, "open failed: permission denied")
+	if appFallback.snapshot().Fault != "open failed: permission denied" {
+		t.Fatalf("fallback fault missing: %q", appFallback.snapshot().Fault)
+	}
+
+	// A runtime service fault takes precedence over the initial open error.
+	svc.SetFault("pipe listener failed")
+	appContract := NewWithFault(svc, "open failed")
+	if got := appContract.snapshot().Fault; got != "pipe listener failed" {
+		t.Fatalf("service fault should take precedence, got %q", got)
+	}
+}
+
+func TestSecurityPageRendersRegisteredSlots(t *testing.T) {
+	svc, _, _ := newTestService(t)
+	app := New(svc)
+	app.page = pageSecurity
+	base := svc.Snapshot()
+	base.Auth.Clients = []bridge.AuthClientDTO{
+		{
+			Path:          `C:\Users\dev\.gemini\users\user1\gb.exe`,
+			Identity:      "sha256:aaaaaaaaaaaaaaaa:1234",
+			Installed:     true,
+			IdentityState: "ok",
+			TokenPath:     `C:\Users\dev\.gemini\users\user1\gb.token`,
+			TokenDeployed: true,
+		},
+		{
+			Path:          `C:\Users\dev\.gemini\users\user2\gb.exe`,
+			Installed:     false,
+			IdentityState: "missing",
+			TokenPath:     `C:\Users\dev\.gemini\users\user2\gb.token`,
+			TokenDeployed: false,
+		},
+	}
+	base.Auth.ClientPath = base.Auth.Clients[0].Path
+	base.Auth.ClientInstalled = true
+	base.Auth.ClientIdentityState = "ok"
+	base.Auth.TokenDeployed = false
+	for _, sz := range b3Sizes {
+		renderShot(t, app, base, "security_slots", sz, "")
+	}
+}

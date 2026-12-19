@@ -35,17 +35,48 @@ type AuditEntry struct {
 	Tool   string `json:"tool,omitempty"`
 }
 
+// AuthClientDTO describes one registered gb.exe slot. Legacy single-slot
+// fields on AuthDTO mirror Clients[0] for existing callers.
+type AuthClientDTO struct {
+	Path          string `json:"path"`
+	Identity      string `json:"identity,omitempty"`
+	Installed     bool   `json:"installed"`
+	IdentityState string `json:"identity_state"`
+	TokenPath     string `json:"token_path,omitempty"`
+	TokenDeployed bool   `json:"token_deployed"`
+}
+
+// DoctorSlotDTO is the per-slot result of gbctl doctor.
+type DoctorSlotDTO struct {
+	Path          string   `json:"path"`
+	OK            bool     `json:"ok"`
+	Installed     bool     `json:"installed"`
+	IdentityState string   `json:"identity_state,omitempty"`
+	TokenPath     string   `json:"token_path,omitempty"`
+	TokenState    string   `json:"token_state,omitempty"`
+	Issues        []string `json:"issues,omitempty"`
+}
+
+// DoctorDTO is the result of gbctl doctor across every registered slot.
+type DoctorDTO struct {
+	OK      bool            `json:"ok"`
+	Strict  bool            `json:"strict"`
+	Clients []DoctorSlotDTO `json:"clients"`
+	Issues  []string        `json:"issues,omitempty"`
+}
+
 type AuthDTO struct {
-	Strict              bool      `json:"strict"`
-	TokenRef            string    `json:"token_ref"`
-	TokenMasked         string    `json:"token_masked"`
-	TokenDeployed       bool      `json:"token_deployed"`
-	TokenPath           string    `json:"token_path,omitempty"`
-	ClientPath          string    `json:"client_path"`
-	ClientIdentity      string    `json:"client_identity,omitempty"`
-	ClientInstalled     bool      `json:"client_installed"`
-	ClientIdentityState string    `json:"client_identity_state,omitempty"`
-	Stats               AuthStats `json:"stats"`
+	Strict              bool            `json:"strict"`
+	TokenRef            string          `json:"token_ref"`
+	TokenMasked         string          `json:"token_masked"`
+	TokenDeployed       bool            `json:"token_deployed"`
+	TokenPath           string          `json:"token_path,omitempty"`
+	ClientPath          string          `json:"client_path"`
+	ClientIdentity      string          `json:"client_identity,omitempty"`
+	ClientInstalled     bool            `json:"client_installed"`
+	ClientIdentityState string          `json:"client_identity_state,omitempty"`
+	Clients             []AuthClientDTO `json:"clients,omitempty"`
+	Stats               AuthStats       `json:"stats"`
 }
 
 type WorkspaceDTO struct {

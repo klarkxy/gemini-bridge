@@ -181,7 +181,7 @@ func Open(opts Options) (*Service, error) {
 	if opts.verifier != nil {
 		s.verifier = opts.verifier
 	} else {
-		s.verifier = newWindowsPeerVerifier(cfg.Auth.ClientPath, cfg.Auth.ClientIdentity)
+		s.verifier = newWindowsPeerVerifier(cfg.Auth.Clients)
 	}
 	return s, nil
 }
@@ -416,10 +416,10 @@ func (s *Service) getVerifier() PeerVerifier {
 	return s.verifier
 }
 
-func (s *Service) updateVerifierExpected(path, identity string) {
+func (s *Service) updateVerifierExpected(clients []AuthClient) {
 	v := s.getVerifier()
 	if wv, ok := v.(*windowsPeerVerifier); ok {
-		wv.setExpectedGB(path, identity)
+		wv.setExpectedClients(clients)
 	}
 }
 
@@ -657,7 +657,8 @@ func (s *Service) Close() { s.Stop() }
 // Auth / install
 // ---------------------------------------------------------------------------
 
-// AuthStatus returns a redacted auth/install snapshot.
+// AuthStatus returns a redacted auth/install snapshot. Legacy single-slot
+// fields mirror Clients[0] so older callers and the desk UI keep working.
 func (s *Service) AuthStatus() AuthDTO {
 	s.mu.Lock()
 	cfg := s.cfg
@@ -665,42 +666,135 @@ func (s *Service) AuthStatus() AuthDTO {
 	stats := s.authStats
 	s.mu.Unlock()
 	if cfg == nil {
-		return AuthDTO{Stats: stats, TokenMasked: MaskToken(tok)}
+		return AuthDTO{Stats: stats, TokenMasked: MaskToken(tok), Clients: []AuthClientDTO{}}
 	}
 	tokenPath := TokenFilePath(s.installDir)
-	deployed := false
-	if b, err := os.ReadFile(tokenPath); err == nil && strings.TrimSpace(string(b)) == tok && tok != "" {
-		deployed = true
-	}
-	clientInstalled := false
-	state := "unconfigured"
-	if cfg.Auth.ClientPath != "" {
-		if id, err := s.cachedIdentity(cfg.Auth.ClientPath); err == nil {
-			clientInstalled = true
-			if cfg.Auth.ClientIdentity == "" || id != cfg.Auth.ClientIdentity {
-				state = "changed"
-			} else {
-				state = "ok"
-			}
-		} else {
-			state = "missing"
-		}
-	}
-	return AuthDTO{
+	dto := AuthDTO{
 		Strict:              cfg.Auth.Strict,
 		TokenRef:            cfg.Auth.TokenRef,
 		TokenMasked:         MaskToken(tok),
-		TokenDeployed:       deployed,
 		TokenPath:           tokenPath,
-		ClientPath:          cfg.Auth.ClientPath,
-		ClientIdentity:      cfg.Auth.ClientIdentity,
-		ClientInstalled:     clientInstalled,
-		ClientIdentityState: state,
+		ClientIdentityState: "unconfigured",
+		Clients:             []AuthClientDTO{},
 		Stats:               stats,
+	}
+	if len(cfg.Auth.Clients) == 0 {
+		dto.TokenDeployed = tokenFileMatches(tokenPath, tok)
+		return dto
+	}
+	allTokens := true
+	for i, cl := range cfg.Auth.Clients {
+		installed, state := s.clientDisplayState(cl)
+		slotTokenPath := TokenFilePath(filepath.Dir(cl.Path))
+		deployed := tokenFileMatches(slotTokenPath, tok)
+		if !deployed {
+			allTokens = false
+		}
+		dto.Clients = append(dto.Clients, AuthClientDTO{
+			Path:          cl.Path,
+			Identity:      cl.Identity,
+			Installed:     installed,
+			IdentityState: state,
+			TokenPath:     slotTokenPath,
+			TokenDeployed: deployed,
+		})
+		if i == 0 {
+			dto.TokenPath = slotTokenPath
+			dto.ClientPath = cl.Path
+			dto.ClientIdentity = cl.Identity
+			dto.ClientInstalled = installed
+			dto.ClientIdentityState = state
+		}
+	}
+	dto.TokenDeployed = allTokens
+	return dto
+}
+
+// clientDisplayState is display-only (cached identity); security checks use
+// real-time FileIdentity.
+func (s *Service) clientDisplayState(cl AuthClient) (bool, string) {
+	id, err := s.cachedIdentity(cl.Path)
+	if err != nil {
+		return false, "missing"
+	}
+	switch {
+	case cl.Identity == "":
+		return true, "unrecorded"
+	case id != cl.Identity:
+		return true, "changed"
+	default:
+		return true, "ok"
 	}
 }
 
-// RotateToken generates a new data-plane token and deploys it when not strict.
+func tokenFileMatches(path, token string) bool {
+	if token == "" {
+		return false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(b)) == token
+}
+
+// slotTokenDirs returns the install directories of every registered slot, or
+// the fallback install dir when no slot is registered yet.
+func slotTokenDirs(cfg *Config, fallback string) []string {
+	dirs := make([]string, 0, len(cfg.Auth.Clients))
+	seen := map[string]bool{}
+	for _, cl := range cfg.Auth.Clients {
+		dir := filepath.Clean(filepath.Dir(cl.Path))
+		key := strings.ToLower(dir)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		dirs = append(dirs, dir)
+	}
+	if len(dirs) == 0 && fallback != "" {
+		dirs = append(dirs, filepath.Clean(fallback))
+	}
+	return dirs
+}
+
+// syncSlotTokens deploys or removes gb.token in every registered slot. Any
+// per-slot failure is collected and reported; partial success is never
+// reported as success.
+func (s *Service) syncSlotTokens(cfg *Config, token string, strict bool) error {
+	registered := len(cfg.Auth.Clients) > 0
+	dirs := slotTokenDirs(cfg, s.installDir)
+	var failures []string
+	for _, dir := range dirs {
+		path := TokenFilePath(dir)
+		if strict {
+			if err := RemoveTokenFile(path); err != nil {
+				failures = append(failures, fmt.Sprintf("%s: %v", path, err))
+			}
+			continue
+		}
+		if registered {
+			if _, err := os.Stat(filepath.Join(dir, GBExeName)); err != nil {
+				failures = append(failures, fmt.Sprintf("%s: registered slot client missing (%v)", path, err))
+				continue
+			}
+		}
+		if err := WriteTokenFile(path, token); err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", path, err))
+		}
+	}
+	if len(failures) > 0 {
+		verb := "deploy"
+		if strict {
+			verb = "remove"
+		}
+		return fmt.Errorf("failed to %s gb.token in %d of %d registered slot(s): %s", verb, len(failures), len(dirs), strings.Join(failures, "; "))
+	}
+	return nil
+}
+
+// RotateToken generates a new data-plane token and deploys it to every
+// registered slot when not strict.
 func (s *Service) RotateToken() (string, AuthDTO, error) {
 	cfg := s.currentConfig()
 	if cfg == nil {
@@ -717,9 +811,11 @@ func (s *Service) RotateToken() (string, AuthDTO, error) {
 		return "", AuthDTO{}, fmt.Errorf("store token: %w", err)
 	}
 	if !cfg.Auth.Strict {
-		if werr := WriteTokenFile(TokenFilePath(s.installDir), tok); werr != nil {
+		if werr := s.syncSlotTokens(cfg, tok, false); werr != nil {
 			_ = s.secrets.Set(cfg.Auth.TokenRef, old)
-			_ = WriteTokenFile(TokenFilePath(s.installDir), old)
+			if old != "" {
+				_ = s.syncSlotTokens(cfg, old, false)
+			}
 			return "", AuthDTO{}, fmt.Errorf("deploy rotated token: %w", werr)
 		}
 	}
@@ -731,13 +827,13 @@ func (s *Service) RotateToken() (string, AuthDTO, error) {
 }
 
 // SetStrict enables/disables strict mode. Enabling rotates the token and
-// removes gb.token; disabling redeploys gb.token with the current token.
+// removes gb.token from every registered slot; disabling redeploys gb.token in
+// every registered slot with the current token. Any slot failure is reported.
 func (s *Service) SetStrict(strict bool) (string, AuthDTO, error) {
 	cfg := s.currentConfig()
 	if cfg == nil {
 		return "", AuthDTO{}, s.faultError()
 	}
-	tokenPath := TokenFilePath(s.installDir)
 	if strict {
 		if err := s.mutateConfig(func(c *Config) error { c.Auth.Strict = true; return nil }, true); err != nil {
 			return "", s.AuthStatus(), err
@@ -746,10 +842,10 @@ func (s *Service) SetStrict(strict bool) (string, AuthDTO, error) {
 		if rerr != nil {
 			return "", s.AuthStatus(), rerr
 		}
-		if derr := RemoveTokenFile(tokenPath); derr != nil {
+		if derr := s.syncSlotTokens(s.currentConfig(), "", true); derr != nil {
 			return tok, s.AuthStatus(), derr
 		}
-		s.auditAdd("auth", "set-strict", "strict mode enabled; token rotated; gb.token removed", "", "", "")
+		s.auditAdd("auth", "set-strict", "strict mode enabled; token rotated; gb.token removed from all registered slots", "", "", "")
 		return tok, s.AuthStatus(), nil
 	}
 	if err := s.mutateConfig(func(c *Config) error { c.Auth.Strict = false; return nil }, false); err != nil {
@@ -758,55 +854,123 @@ func (s *Service) SetStrict(strict bool) (string, AuthDTO, error) {
 	s.mu.Lock()
 	tok := s.dataToken
 	s.mu.Unlock()
-	if err := WriteTokenFile(tokenPath, tok); err != nil {
+	if err := s.syncSlotTokens(s.currentConfig(), tok, false); err != nil {
 		return "", s.AuthStatus(), fmt.Errorf("deploy token: %w", err)
 	}
-	s.auditAdd("auth", "set-strict", "strict mode disabled; gb.token redeployed", "", "", "")
+	s.auditAdd("auth", "set-strict", "strict mode disabled; gb.token redeployed to all registered slots", "", "", "")
 	return "", s.AuthStatus(), nil
 }
 
-// InstallClient installs gb.exe + gb.token into the install dir, records the
-// program identity and updates the peer verifier.
+// resolveInstallSlotDir validates and normalizes an explicit install slot
+// directory. Relative paths, wildcards and volume roots are rejected.
+func resolveInstallSlotDir(slotDir, fallback string) (string, error) {
+	dir := strings.TrimSpace(slotDir)
+	if dir == "" {
+		dir = strings.TrimSpace(fallback)
+	}
+	if dir == "" {
+		return "", errors.New("install slot directory is empty")
+	}
+	if strings.ContainsAny(dir, "*?") {
+		return "", fmt.Errorf("install slot directory must not contain wildcards: %q", dir)
+	}
+	if strings.ContainsAny(dir, "<>\"|\x00") {
+		return "", fmt.Errorf("install slot directory contains invalid characters: %q", dir)
+	}
+	if !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("install slot directory must be absolute: %q", dir)
+	}
+	dir = filepath.Clean(dir)
+	if filepath.Dir(dir) == dir {
+		return "", fmt.Errorf("install slot directory must not be a volume root: %q", dir)
+	}
+	return dir, nil
+}
+
+func sameAuthClientPath(a, b string) bool {
+	na, nb := normalizePeerPath(a), normalizePeerPath(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if strings.EqualFold(na, nb) {
+		return true
+	}
+	ra, ea := RealPath(a)
+	rb, eb := RealPath(b)
+	return ea == nil && eb == nil && strings.EqualFold(ra, rb)
+}
+
+func upsertAuthClient(a *AuthConfig, targetExe, ident string) {
+	for i := range a.Clients {
+		if sameAuthClientPath(a.Clients[i].Path, targetExe) {
+			a.Clients[i].Path = targetExe
+			a.Clients[i].Identity = ident
+			return
+		}
+	}
+	a.Clients = append(a.Clients, AuthClient{Path: targetExe, Identity: ident})
+}
+
+// InstallClient installs gb.exe + gb.token into the service install dir and
+// records the exact slot path and real-time identity.
 func (s *Service) InstallClient(strict bool) (AuthDTO, error) {
+	dto, _, err := s.InstallClientSlot(strict, "")
+	return dto, err
+}
+
+// InstallClientSlot installs/refreshes one explicitly selected gb.exe slot
+// (slotDir empty means the service install dir), records the exact absolute
+// path and real-time FileIdentity, and keeps every other registered slot. Token
+// deployment or removal covers ALL registered slots; any slot failure is
+// returned as an error instead of reporting success.
+func (s *Service) InstallClientSlot(strict bool, slotDir string) (AuthDTO, string, error) {
 	cfg := s.currentConfig()
 	if cfg == nil {
-		return s.AuthStatus(), s.faultError()
+		return s.AuthStatus(), "", s.faultError()
 	}
 	src := s.gbSource
 	if src == "" {
 		var err error
 		src, err = ResolveGBSource()
 		if err != nil {
-			return s.AuthStatus(), err
+			return s.AuthStatus(), "", err
 		}
 	}
-	targetDir := s.installDir
-	targetExe := filepath.Join(targetDir, GBExeName)
-	targetTok := TokenFilePath(targetDir)
+	targetDir, err := resolveInstallSlotDir(slotDir, s.installDir)
+	if err != nil {
+		return s.AuthStatus(), "", err
+	}
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return s.AuthStatus(), "", fmt.Errorf("create install dir %s: %w", targetDir, err)
+	}
+	canonicalDir := targetDir
+	if rp, rerr := RealPath(targetDir); rerr == nil {
+		canonicalDir = rp
+	}
+	targetExe := filepath.Join(canonicalDir, GBExeName)
 	ident, err := InstallGBCLIFromTo(src, targetExe)
 	if err != nil {
-		return s.AuthStatus(), err
+		return s.AuthStatus(), "", err
 	}
 	s.storeIdentity(targetExe, ident)
-	wasStrict := cfg.Auth.Strict
 	if err := s.mutateConfig(func(c *Config) error {
-		c.Auth.ClientPath = targetExe
-		c.Auth.ClientIdentity = ident
+		upsertAuthClient(&c.Auth, targetExe, ident)
 		if strict {
 			c.Auth.Strict = true
 		}
 		return nil
 	}, strict); err != nil {
-		return s.AuthStatus(), err
+		return s.AuthStatus(), "", err
 	}
-	s.updateVerifierExpected(targetExe, ident)
+	current := s.currentConfig()
+	s.updateVerifierExpected(current.Auth.Clients)
 	s.mu.Lock()
 	tok := s.dataToken
 	s.mu.Unlock()
 	if tok == "" {
 		t, _, terr := EnsureSecret(s.secrets, cfg.Auth.TokenRef)
 		if terr != nil {
-			return s.AuthStatus(), terr
+			return s.AuthStatus(), "", terr
 		}
 		tok = t
 		s.mu.Lock()
@@ -816,28 +980,105 @@ func (s *Service) InstallClient(strict bool) (AuthDTO, error) {
 	if strict {
 		newTok, gerr := GenerateToken()
 		if gerr != nil {
-			return s.AuthStatus(), gerr
+			return s.AuthStatus(), "", gerr
 		}
 		if serr := s.secrets.Set(cfg.Auth.TokenRef, newTok); serr != nil {
-			return s.AuthStatus(), serr
+			return s.AuthStatus(), "", serr
 		}
 		s.mu.Lock()
 		s.dataToken = newTok
 		s.mu.Unlock()
-		if rerr := RemoveTokenFile(targetTok); rerr != nil {
-			return s.AuthStatus(), rerr
-		}
-	} else if wasStrict {
-		if rerr := RemoveTokenFile(targetTok); rerr != nil {
-			return s.AuthStatus(), rerr
+	}
+	if current.Auth.Strict {
+		// Strict mode never keeps gb.token on disk: make sure stale files are
+		// removed in every registered slot (including a freshly re-installed one).
+		if serr := s.syncSlotTokens(current, "", true); serr != nil {
+			return s.AuthStatus(), targetExe, serr
 		}
 	} else {
-		if werr := WriteTokenFile(targetTok, tok); werr != nil {
-			return s.AuthStatus(), werr
+		if serr := s.syncSlotTokens(current, tok, false); serr != nil {
+			return s.AuthStatus(), targetExe, serr
 		}
 	}
 	s.auditAdd("install", "install", targetExe, "", "", "")
-	return s.AuthStatus(), nil
+	return s.AuthStatus(), targetExe, nil
+}
+
+// Doctor audits every registered client slot: real-time gb.exe identity and
+// gb.token state. Every failure is reported per slot; it never claims all
+// slots are healthy when any check fails.
+func (s *Service) Doctor() DoctorDTO {
+	report := DoctorDTO{Clients: []DoctorSlotDTO{}}
+	cfg := s.currentConfig()
+	if cfg == nil {
+		report.Issues = append(report.Issues, "service is not available: "+s.Fault())
+		return report
+	}
+	report.Strict = cfg.Auth.Strict
+	s.mu.Lock()
+	tok := s.dataToken
+	s.mu.Unlock()
+	if len(cfg.Auth.Clients) == 0 {
+		report.Issues = append(report.Issues, "no client slot is registered; run gbctl install (or gbctl install --slot DIR)")
+		if report.Strict {
+			if _, err := os.Stat(TokenFilePath(s.installDir)); err == nil {
+				report.Issues = append(report.Issues, "strict mode enabled but gb.token is still present at "+TokenFilePath(s.installDir))
+			}
+		}
+	}
+	for _, cl := range cfg.Auth.Clients {
+		dir := filepath.Dir(cl.Path)
+		slot := DoctorSlotDTO{
+			Path:          cl.Path,
+			TokenPath:     TokenFilePath(dir),
+			IdentityState: "",
+			Issues:        []string{},
+		}
+		if id, err := FileIdentity(cl.Path); err != nil {
+			slot.IdentityState = "missing"
+			slot.Issues = append(slot.Issues, fmt.Sprintf("gb.exe missing or unreadable: %v", err))
+		} else {
+			slot.Installed = true
+			switch {
+			case cl.Identity == "":
+				slot.IdentityState = "unrecorded"
+				slot.Issues = append(slot.Issues, "program identity is not recorded; run gbctl install --slot \""+dir+"\"")
+			case id != cl.Identity:
+				slot.IdentityState = "changed"
+				slot.Issues = append(slot.Issues, fmt.Sprintf("program identity changed (recorded %s, actual %s); run gbctl install --slot %q to repair", cl.Identity, id, dir))
+			default:
+				slot.IdentityState = "ok"
+			}
+		}
+		_, statErr := os.Stat(slot.TokenPath)
+		tokenExists := statErr == nil
+		switch {
+		case cfg.Auth.Strict:
+			if tokenExists {
+				slot.TokenState = "unexpected"
+				slot.Issues = append(slot.Issues, "strict mode enabled but gb.token is still present at "+slot.TokenPath)
+			} else {
+				slot.TokenState = "absent"
+			}
+		case !tokenExists:
+			slot.TokenState = "missing"
+			slot.Issues = append(slot.Issues, "gb.token is missing at "+slot.TokenPath+"; run gbctl auth rotate or gbctl install --slot \""+dir+"\"")
+		case !tokenFileMatches(slot.TokenPath, tok):
+			slot.TokenState = "stale"
+			slot.Issues = append(slot.Issues, "gb.token content does not match the current data token at "+slot.TokenPath+"; run gbctl auth rotate")
+		default:
+			slot.TokenState = "deployed"
+		}
+		slot.OK = len(slot.Issues) == 0
+		report.Clients = append(report.Clients, slot)
+	}
+	report.OK = len(report.Issues) == 0
+	for _, c := range report.Clients {
+		if !c.OK {
+			report.OK = false
+		}
+	}
+	return report
 }
 
 // SetSecret stores a secret reference used by MCP env/header refs.
