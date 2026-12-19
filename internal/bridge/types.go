@@ -141,6 +141,9 @@ type ClientRequest struct {
 	Arguments json.RawMessage `json:"arguments,omitempty"`
 	WaitSecs  int             `json:"wait_secs,omitempty"`
 	Offset    int64           `json:"offset,omitempty"`
+	Tail      int             `json:"tail,omitempty"`
+	Status    string          `json:"status,omitempty"`
+	Since     string          `json:"since,omitempty"`
 	Path      []string        `json:"path,omitempty"`
 	Limit     int             `json:"limit,omitempty"`
 }

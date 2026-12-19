@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -68,6 +68,7 @@ type JobDTO struct {
 	Tool           string          `json:"tool,omitempty"`
 	Argv           []string        `json:"argv,omitempty"`
 	Cwd            string          `json:"cwd,omitempty"`
+	CwdRequested   string          `json:"cwd_requested,omitempty"`
 	Server         string          `json:"server,omitempty"`
 	MCPTool        string          `json:"mcp_tool,omitempty"`
 	Arguments      json.RawMessage `json:"arguments,omitempty"`
@@ -293,7 +294,13 @@ func ComputeJobDigest(spec JobSpec) string {
 	write(spec.Kind)
 	write(spec.Tool)
 	write(spec.Session)
-	write(jobSpecCwdKey(spec))
+	// Principal is part of the request identity so two callers can never share
+	// or overwrite each other's job ledger entry.
+	write(spec.Principal)
+	// Hash the normalized original requested cwd, not the policy-resolved
+	// Cwd, so retries stay idempotent even when the default workspace or
+	// policy evaluation changes between attempts.
+	write(strings.TrimSpace(spec.CwdRequested))
 	for _, a := range spec.Argv {
 		write(a)
 	}
@@ -319,12 +326,19 @@ func canonicalJSON(raw json.RawMessage) string {
 	return string(b)
 }
 
-// Submit registers a job. The same job_id with the same digest returns the
-// original job; a different digest returns ErrCodeJobConflict.
+// Submit registers a job. The same job_id with the same principal and same
+// digest returns the original job; another principal or a different digest
+// returns ErrCodeJobConflict without leaking any existing job content.
 func (m *JobManager) Submit(spec JobSpec, verdict Verdict) (*JobView, string) {
 	m.mu.Lock()
 	m.pruneLocked()
 	if existing, ok := m.jobs[spec.ID]; ok {
+		// Principal isolation must be checked before the digest so a different
+		// caller never learns whether a job id exists or what it contains.
+		if existing.spec.Principal != spec.Principal {
+			m.mu.Unlock()
+			return nil, ErrCodeJobConflict
+		}
 		if existing.spec.Digest == spec.Digest {
 			v := m.viewLocked(existing, 0, 0)
 			m.mu.Unlock()
@@ -626,6 +640,7 @@ func (m *JobManager) jobDTOLocked(j *job, now time.Time) JobDTO {
 		Tool:           j.spec.Tool,
 		Argv:           append([]string(nil), j.spec.Argv...),
 		Cwd:            j.spec.Cwd,
+		CwdRequested:   j.spec.CwdRequested,
 		Server:         j.spec.Server,
 		MCPTool:        j.spec.MCPTool,
 		Arguments:      append(json.RawMessage(nil), j.spec.Arguments...),
@@ -865,6 +880,19 @@ func (m *JobManager) GetAt(id string, offset int64, max int, principal string, a
 // Wait long-polls until the job is terminal, waitSecs elapses, or ctx ends
 // (for example when the pipe client disconnects). It never cancels the job.
 func (m *JobManager) Wait(ctx context.Context, id string, offset int64, waitSecs int, principal string, admin bool) (JobView, error) {
+	return m.waitView(ctx, id, waitSecs, principal, admin, func(j *job) JobView {
+		return m.viewLocked(j, offset, 0)
+	})
+}
+
+// WaitTail is Wait with the returned page computed as the latest tail window.
+func (m *JobManager) WaitTail(ctx context.Context, id string, tailBytes int, waitSecs int, principal string, admin bool) (JobView, error) {
+	return m.waitView(ctx, id, waitSecs, principal, admin, func(j *job) JobView {
+		return m.tailViewLocked(j, tailBytes)
+	})
+}
+
+func (m *JobManager) waitView(ctx context.Context, id string, waitSecs int, principal string, admin bool, render func(*job) JobView) (JobView, error) {
 	if waitSecs < 0 {
 		waitSecs = 0
 	}
@@ -882,7 +910,7 @@ func (m *JobManager) Wait(ctx context.Context, id string, offset int64, waitSecs
 		return JobView{}, ErrUnauthorized
 	}
 	if IsTerminalStatus(j.status) || waitSecs == 0 {
-		v := m.viewLocked(j, offset, 0)
+		v := render(j)
 		m.mu.Unlock()
 		return v, nil
 	}
@@ -893,7 +921,7 @@ func (m *JobManager) Wait(ctx context.Context, id string, offset int64, waitSecs
 		rem := time.Until(deadline)
 		if rem <= 0 {
 			m.mu.Lock()
-			v := m.viewLocked(j, offset, 0)
+			v := render(j)
 			m.mu.Unlock()
 			return v, nil
 		}
@@ -905,31 +933,70 @@ func (m *JobManager) Wait(ctx context.Context, id string, offset int64, waitSecs
 		case <-ctx.Done():
 			timer.Stop()
 			m.mu.Lock()
-			v := m.viewLocked(j, offset, 0)
+			v := render(j)
 			m.mu.Unlock()
 			return v, nil
 		}
 		m.mu.Lock()
 		if IsTerminalStatus(j.status) {
-			v := m.viewLocked(j, offset, 0)
+			v := render(j)
 			m.mu.Unlock()
 			return v, nil
 		}
 	}
 }
 
-// List returns recent jobs newest-first. Non-admin callers only see their own
-// principal's jobs.
-func (m *JobManager) List(limit int, principal string, admin bool) []JobDTO {
+// GetTail returns a job snapshot plus a tail page computed against the latest
+// end offset (UTF-8 rune aligned) at the time of the call.
+func (m *JobManager) GetTail(id string, tailBytes int, principal string, admin bool) (JobView, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pruneLocked()
+	j, err := m.lookupLocked(id, principal, admin)
+	if err != nil {
+		return JobView{}, err
+	}
+	return m.tailViewLocked(j, tailBytes), nil
+}
+
+func (m *JobManager) tailViewLocked(j *job, tailBytes int) JobView {
+	now := m.now()
+	return JobView{
+		Job:  m.jobDTOLocked(j, now),
+		Page: j.out.tailPage(tailBytes),
+	}
+}
+
+// JobListFilter combines optional filters for job.list. Principal isolation is
+// always applied first, then these filters, then Limit.
+type JobListFilter struct {
+	Limit  int
+	Cwd    string
+	Tool   string
+	Status string
+	Since  time.Time
+}
+
+// ListFiltered returns recent jobs newest-first after principal isolation and
+// combined filtering, then applies the limit.
+func (m *JobManager) ListFiltered(filter JobListFilter, principal string, admin bool) []JobDTO {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneLocked()
+	limit := filter.Limit
 	if limit <= 0 {
 		limit = 50
 	}
 	if limit > 200 {
 		limit = 200
 	}
+	wantCwd := strings.TrimSpace(filter.Cwd)
+	wantCwdCanon := ""
+	if wantCwd != "" {
+		wantCwdCanon = canonicalLower(wantCwd)
+	}
+	wantTool := strings.TrimSpace(filter.Tool)
+	wantStatus := strings.TrimSpace(filter.Status)
 	out := make([]JobDTO, 0, limit)
 	now := m.now()
 	for i := len(m.order) - 1; i >= 0 && len(out) < limit; i-- {
@@ -937,12 +1004,113 @@ func (m *JobManager) List(limit int, principal string, admin bool) []JobDTO {
 		if j == nil {
 			continue
 		}
+		// Principal isolation always comes first.
 		if !admin && j.spec.Principal != principal {
+			continue
+		}
+		if wantCwdCanon != "" && !jobMatchesCwd(j, wantCwdCanon) {
+			continue
+		}
+		if wantTool != "" && !jobMatchesTool(j, wantTool) {
+			continue
+		}
+		if wantStatus != "" && j.status != wantStatus {
+			continue
+		}
+		if !filter.Since.IsZero() && j.createdAt.Before(filter.Since) {
 			continue
 		}
 		out = append(out, m.jobDTOLocked(j, now))
 	}
 	return out
+}
+
+func jobMatchesCwd(j *job, wantCanonical string) bool {
+	if j.spec.Cwd != "" && canonicalLower(j.spec.Cwd) == wantCanonical {
+		return true
+	}
+	if req := strings.TrimSpace(j.spec.CwdRequested); req != "" && canonicalLower(req) == wantCanonical {
+		return true
+	}
+	return false
+}
+
+func jobMatchesTool(j *job, want string) bool {
+	if j.spec.Tool == want {
+		return true
+	}
+	return j.spec.Server != "" && j.spec.Server == want
+}
+
+// List returns recent jobs newest-first. Non-admin callers only see their own
+// principal's jobs.
+func (m *JobManager) List(limit int, principal string, admin bool) []JobDTO {
+	return m.ListFiltered(JobListFilter{Limit: limit}, principal, admin)
+}
+
+// ValidJobStatus reports whether status is a job lifecycle status accepted by
+// job.list filtering.
+func ValidJobStatus(status string) bool {
+	switch status {
+	case StatusPendingReview, StatusQueued, StatusRunning, StatusCompleted, StatusFailed, StatusTimeout, StatusRejected, StatusCancelled, StatusExpired:
+		return true
+	}
+	return false
+}
+
+// ParseJobSince parses a --since filter value: an RFC3339 timestamp, a
+// YYYY-MM-DD date, a Unix timestamp in seconds, or a relative duration such as
+// "30m", "2h" or "1d" measured backwards from now.
+func ParseJobSince(raw string, now time.Time) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02", s, time.Local); err == nil {
+		return t, nil
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n < 0 {
+			return time.Time{}, fmt.Errorf("invalid since value %q: timestamp must not be negative", raw)
+		}
+		return time.Unix(n, 0), nil
+	}
+	if strings.HasSuffix(s, "d") && len(s) > 1 {
+		if n, err := strconv.Atoi(strings.TrimSuffix(s, "d")); err == nil {
+			if n < 0 {
+				return time.Time{}, fmt.Errorf("invalid since value %q: duration must not be negative", raw)
+			}
+			return now.Add(-time.Duration(n) * 24 * time.Hour), nil
+		}
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		if d < 0 {
+			return time.Time{}, fmt.Errorf("invalid since value %q: duration must not be negative", raw)
+		}
+		return now.Add(-d), nil
+	}
+	return time.Time{}, fmt.Errorf("invalid since value %q: use an RFC3339 timestamp or a duration like 30m/2h/1d", raw)
+}
+
+// JobIDFromIdempotencyKey deterministically maps a caller-supplied idempotency
+// key to the existing 32-char lowercase hex job_id space, so retries reuse the
+// same job ledger entry instead of a second table. Empty keys are rejected.
+func JobIDFromIdempotencyKey(key string) (string, error) {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return "", errors.New("idempotency key must not be empty")
+	}
+	if len(k) > 256 {
+		return "", errors.New("idempotency key is too long (max 256 bytes)")
+	}
+	sum := sha256.Sum256([]byte("gemini-bridge-idempotency-key:" + k))
+	return hex.EncodeToString(sum[:16]), nil
 }
 
 // Counts returns pending_review, queued, running and total job counts.
@@ -1060,16 +1228,3 @@ func (m *JobManager) Close() {
 	case <-time.After(5 * time.Second):
 	}
 }
-
-// jobSpecCwdKey returns the cwd used in the request digest.
-func jobSpecCwdKey(spec JobSpec) string {
-	if spec.Cwd != "" {
-		return spec.Cwd
-	}
-	if spec.CwdRequested != "" {
-		return filepath.Clean(spec.CwdRequested)
-	}
-	return ""
-}
-
-var _ = strings.TrimSpace

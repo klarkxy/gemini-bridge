@@ -1882,11 +1882,37 @@ func (s *Service) revalidateJob(spec JobSpec) Verdict {
 	if !cfg.Armed {
 		return denyVerdict(ErrCodePaused, "gateway is paused")
 	}
-	if spec.Kind == "mcp" {
-		return s.evaluateMCP(cfg, spec.Server, spec.MCPTool, spec.Arguments, spec.CwdRequested)
+	// Revalidate against the directory bound at submission time. Without an
+	// explicit request the bound directory is re-checked directly, so a later
+	// default-workspace change never migrates an existing job. For explicit
+	// requests, re-resolve the original requested path and require it to land
+	// on the same bound directory.
+	rawCwd := spec.CwdRequested
+	if strings.TrimSpace(rawCwd) == "" {
+		rawCwd = spec.Cwd
 	}
-	v, _ := s.evaluateCLIByID(cfg, spec.Tool, spec.Argv, spec.CwdRequested)
+	var v Verdict
+	if spec.Kind == "mcp" {
+		v = s.evaluateMCP(cfg, spec.Server, spec.MCPTool, spec.Arguments, rawCwd)
+	} else {
+		v, _ = s.evaluateCLIByID(cfg, spec.Tool, spec.Argv, rawCwd)
+	}
+	if v.Decision == PolicyDeny {
+		return v
+	}
+	if !sameBoundWorkspace(v.ResolvedCwd, spec.Cwd) {
+		return denyVerdict(ErrCodeWorkspaceInvalid, "resolved workspace changed before execution")
+	}
 	return v
+}
+
+func sameBoundWorkspace(resolved, bound string) bool {
+	r := strings.TrimSpace(resolved)
+	b := strings.TrimSpace(bound)
+	if r == "" || b == "" {
+		return false
+	}
+	return canonicalLower(r) == canonicalLower(b)
 }
 
 func (s *Service) runJob(ctx context.Context, spec JobSpec, appendOut func(stream byte, p []byte)) RunResult {
@@ -1957,6 +1983,16 @@ func (s *Service) ListJobs(limit int) []JobDTO {
 	return s.jobs.List(limit, "", true)
 }
 
+// auditJobResult records a job lifecycle action. The real job id is always the
+// audit JobID; any error code is kept only in the reason field.
+func (s *Service) auditJobResult(action, id string, dto JobDTO) {
+	reason := "status=" + dto.Status
+	if dto.ErrorCode != "" {
+		reason += "; error_code=" + dto.ErrorCode
+	}
+	s.auditAdd("job", action, id, reason, id, dto.Tool)
+}
+
 // ApproveJob approves a pending_review job once (UI/admin only).
 func (s *Service) ApproveJob(id string) (JobDTO, error) {
 	if s.jobs == nil {
@@ -1964,7 +2000,7 @@ func (s *Service) ApproveJob(id string) (JobDTO, error) {
 	}
 	dto, err := s.jobs.Approve(id)
 	if err == nil {
-		s.auditAdd("job", "approve", id, "status="+dto.Status, dto.ErrorCode, dto.Tool)
+		s.auditJobResult("approve", id, dto)
 	}
 	return dto, err
 }
@@ -1976,7 +2012,7 @@ func (s *Service) RejectJob(id string) (JobDTO, error) {
 	}
 	dto, err := s.jobs.Reject(id)
 	if err == nil {
-		s.auditAdd("job", "reject", id, "status="+dto.Status, dto.ErrorCode, dto.Tool)
+		s.auditJobResult("reject", id, dto)
 	}
 	return dto, err
 }
@@ -1988,7 +2024,7 @@ func (s *Service) CancelJob(id string) (JobDTO, error) {
 	}
 	dto, err := s.jobs.Cancel(id, "", true)
 	if err == nil {
-		s.auditAdd("job", "cancel", id, "status="+dto.Status, "", dto.Tool)
+		s.auditJobResult("cancel", id, dto)
 	}
 	return dto, err
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -18,9 +19,9 @@ var dataActionFields = map[string]map[string]bool{
 	"health":     setOf("version", "action", "api_key"),
 	"list":       setOf("version", "action", "api_key"),
 	"help":       setOf("version", "action", "api_key", "tool", "path"),
-	"job.list":   setOf("version", "action", "api_key", "limit"),
-	"job.status": setOf("version", "action", "api_key", "job_id", "offset"),
-	"job.wait":   setOf("version", "action", "api_key", "job_id", "wait_secs", "offset"),
+	"job.list":   setOf("version", "action", "api_key", "limit", "cwd", "tool", "status", "since"),
+	"job.status": setOf("version", "action", "api_key", "job_id", "offset", "tail"),
+	"job.wait":   setOf("version", "action", "api_key", "job_id", "wait_secs", "offset", "tail"),
 	"job.cancel": setOf("version", "action", "api_key", "job_id"),
 }
 
@@ -44,8 +45,16 @@ type parsedDataRequest struct {
 	arguments json.RawMessage
 	waitSecs  int
 	offset    int64
+	tail      int
+	hasTail   bool
 	path      []string
 	limit     int
+
+	// job.list filters
+	filterCwd    string
+	filterTool   string
+	filterStatus string
+	since        time.Time
 }
 
 func validJobID(id string) bool {
@@ -281,6 +290,18 @@ func parseDataRequest(raw []byte) (*parsedDataRequest, string, string) {
 			}
 			req.offset = v
 		}
+		if v, ok, e := fieldInt(m, "tail"); e != nil {
+			return nil, ErrCodeInvalidRequest, e.Error()
+		} else if ok {
+			if v < 1 || v > MaxTailBytes {
+				return nil, ErrCodeInvalidRequest, fmt.Sprintf("tail must be between 1 and %d", MaxTailBytes)
+			}
+			if _, hasOffset := m["offset"]; hasOffset {
+				return nil, ErrCodeInvalidRequest, "offset and tail are mutually exclusive"
+			}
+			req.tail = int(v)
+			req.hasTail = true
+		}
 	case "job.list":
 		if v, ok, e := fieldInt(m, "limit"); e != nil {
 			return nil, ErrCodeInvalidRequest, e.Error()
@@ -289,6 +310,42 @@ func parseDataRequest(raw []byte) (*parsedDataRequest, string, string) {
 				return nil, ErrCodeInvalidRequest, "limit must be between 1 and 200"
 			}
 			req.limit = int(v)
+		}
+		if v, ok, e := fieldString(m, "cwd"); e != nil {
+			return nil, ErrCodeInvalidRequest, e.Error()
+		} else if ok {
+			s := strings.TrimSpace(v)
+			if len(s) > 4096 || strings.ContainsAny(s, "\x00\r\n") {
+				return nil, ErrCodeInvalidRequest, "cwd filter is too long or contains invalid characters"
+			}
+			req.filterCwd = s
+		}
+		if v, ok, e := fieldString(m, "tool"); e != nil {
+			return nil, ErrCodeInvalidRequest, e.Error()
+		} else if ok {
+			s := strings.TrimSpace(v)
+			if len(s) > 200 || strings.ContainsAny(s, "\x00\r\n\t ") {
+				return nil, ErrCodeInvalidRequest, "tool filter contains invalid characters"
+			}
+			req.filterTool = s
+		}
+		if v, ok, e := fieldString(m, "status"); e != nil {
+			return nil, ErrCodeInvalidRequest, e.Error()
+		} else if ok {
+			s := strings.TrimSpace(v)
+			if s != "" && !ValidJobStatus(s) {
+				return nil, ErrCodeInvalidRequest, "unknown status filter: " + s
+			}
+			req.filterStatus = s
+		}
+		if v, ok, e := fieldString(m, "since"); e != nil {
+			return nil, ErrCodeInvalidRequest, e.Error()
+		} else if ok {
+			t, perr := ParseJobSince(v, time.Now())
+			if perr != nil {
+				return nil, ErrCodeInvalidRequest, perr.Error()
+			}
+			req.since = t
 		}
 	}
 	return req, "", ""
@@ -478,16 +535,34 @@ func (s *Service) handleDataRequest(ctx context.Context, peer PeerIdentity, raw 
 	case "call":
 		return s.handleCallSubmit(cfg, req, principal)
 	case "job.list":
-		jobs := s.jobs.List(req.limit, principal, false)
+		jobs := s.jobs.ListFiltered(JobListFilter{
+			Limit:  req.limit,
+			Cwd:    req.filterCwd,
+			Tool:   req.filterTool,
+			Status: req.filterStatus,
+			Since:  req.since,
+		}, principal, false)
 		return &ProtocolResponse{Version: ProtocolVersion, OK: true, Status: StatusOK, Terminal: true, Jobs: jobs}
 	case "job.status":
-		v, err := s.jobs.GetAt(req.jobID, req.offset, 0, principal, false)
+		var v JobView
+		var err error
+		if req.hasTail {
+			v, err = s.jobs.GetTail(req.jobID, req.tail, principal, false)
+		} else {
+			v, err = s.jobs.GetAt(req.jobID, req.offset, 0, principal, false)
+		}
 		if err != nil {
 			return jobLookupErrorResponse(req.jobID, err)
 		}
 		return jobResponse("job.status", v)
 	case "job.wait":
-		v, err := s.jobs.Wait(ctx, req.jobID, req.offset, req.waitSecs, principal, false)
+		var v JobView
+		var err error
+		if req.hasTail {
+			v, err = s.jobs.WaitTail(ctx, req.jobID, req.tail, req.waitSecs, principal, false)
+		} else {
+			v, err = s.jobs.Wait(ctx, req.jobID, req.offset, req.waitSecs, principal, false)
+		}
 		if err != nil {
 			return jobLookupErrorResponse(req.jobID, err)
 		}

@@ -7,6 +7,9 @@ import (
 
 const OutputPageSize = 32 * 1024
 
+// MaxTailBytes is the maximum tail window accepted by --tail / protocol tail.
+const MaxTailBytes = 32768
+
 type outSpan struct {
 	start  int64
 	end    int64
@@ -183,6 +186,60 @@ func (b *outputBuffer) read(offset int64, max int) outputPage {
 	page.NextOffset = absEnd
 	page.HasMore = absEnd < end
 	return page
+}
+
+// tailPage returns a single page ending at the latest buffered byte, covering
+// at most n bytes and starting on a UTF-8 rune boundary so the returned output
+// never starts in the middle of a multi-byte rune. HasMore is always false.
+func (b *outputBuffer) tailPage(n int) outputPage {
+	if n <= 0 {
+		n = 1
+	}
+	if n > MaxTailBytes {
+		n = MaxTailBytes
+	}
+	start := b.startOffset()
+	end := b.endOffset
+	off := end - int64(n)
+	if off < start {
+		off = start
+	}
+	if off < end {
+		idx := off - start
+		if off == start {
+			// Head trimming may leave leading continuation bytes; skip them
+			// so the tail starts on a rune boundary.
+			for idx < int64(len(b.data)) && isUTF8Continuation(b.data[idx]) {
+				idx++
+			}
+		} else {
+			// Back up to the start of the rune containing the cut.
+			for idx > 0 && isUTF8Continuation(b.data[idx]) {
+				idx--
+			}
+		}
+		off = start + idx
+	}
+	// A single page is capped at OutputPageSize; if backing up to a rune
+	// boundary pushed the slice past a page, snap forward to a rune start.
+	if end-off > OutputPageSize {
+		off = end - OutputPageSize
+		idx := off - start
+		for idx < int64(len(b.data)) && isUTF8Continuation(b.data[idx]) {
+			idx++
+		}
+		off = start + idx
+	}
+	if off >= end {
+		return outputPage{
+			Offset:        end,
+			NextOffset:    end,
+			AvailableFrom: start,
+			TotalEnd:      end,
+			Truncated:     b.truncated(),
+		}
+	}
+	return b.read(off, int(end-off))
 }
 
 // encodeOutput converts raw page bytes into wire strings. Valid UTF-8 is sent

@@ -17,27 +17,31 @@ import (
 const gbUsage = `Usage:
   gb list
   gb help [tool] [subcommand...]
-  gb run [-cwd DIR] [-wait 45] [-session S] [-key TOKEN] [-pipe PIPE] [-json] <tool> -- <subcommand> [args...]
-  gb call [-cwd DIR] [-wait 45] [-session S] [-key TOKEN] [-pipe PIPE] [-json] <server>.<tool> [--json '<object>']
+  gb run [-cwd DIR] [-wait 45] [-session S] [-idempotency-key KEY] [-key TOKEN] [-pipe PIPE] [-json] <tool> -- <subcommand> [args...]
+  gb call [-cwd DIR] [-wait 45] [-session S] [-idempotency-key KEY] [-key TOKEN] [-pipe PIPE] [-json] <server>.<tool> [--json '<object>']
   gb health
-  gb job list [-limit N]
-  gb job status <job_id> [--offset N]
-  gb job wait <job_id> [-wait 45] [--offset N]
+  gb job list [-limit N] [--cwd DIR] [--tool NAME] [--status STATUS] [--since RFC3339|30m|2h|1d]
+  gb job status <job_id> [--offset N | --tail N]
+  gb job wait <job_id> [-wait 45] [--offset N | --tail N]
   gb job cancel <job_id>
 
 Token: -key > GEMINI_BRIDGE_TOKEN > gb.token next to gb.exe
 Pipe:  -pipe > GEMINI_BRIDGE_PIPE > \\.\pipe\gemini-bridge
 Note:  flags before the tool name are gateway options; everything after -- is passed verbatim.
+       --idempotency-key maps a retry to the same 32-hex job_id (valid only while the
+       original service process and its job retention keep that job).
+       --tail N (1..32768) returns the latest UTF-8-aligned tail and cannot be combined with --offset.
 Exit:  0 ok | 1 failed | 2 usage | 20 running | 21 pending_review | 22 rejected | 23 unauthorized
        24 timeout | 25 cancelled | 26 not found/expired | 27 pipe error | 28 conflict/capacity`
 
 type globalOpts struct {
-	key     string
-	pipe    string
-	cwd     string
-	session string
-	wait    int
-	jsonOut bool
+	key         string
+	pipe        string
+	cwd         string
+	session     string
+	idempotency string
+	wait        int
+	jsonOut     bool
 }
 
 func (o *globalOpts) resolveToken() string {
@@ -126,6 +130,36 @@ func splitFlagName(tok string) (name, val string, hasVal bool) {
 		return "-" + s[:idx], s[idx+1:], true
 	}
 	return "-" + s, "", false
+}
+
+// flagNamePresent reports whether the canonical flag (single leading dash)
+// appears before any "--" separator.
+func flagNamePresent(args []string, canonical string) bool {
+	for _, tok := range args {
+		if tok == "--" {
+			return false
+		}
+		if strings.HasPrefix(tok, "-") && tok != "-" {
+			name, _, _ := splitFlagName(tok)
+			if name == canonical {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolveJobID derives the job id from an optional idempotency key, or
+// generates a fresh random id when no key was supplied.
+func resolveJobID(o *globalOpts, args []string) (string, error) {
+	if !flagNamePresent(args, "-idempotency-key") {
+		return bridge.GenerateJobID()
+	}
+	key := strings.TrimSpace(o.idempotency)
+	if key == "" {
+		return "", errors.New("--idempotency-key must not be empty")
+	}
+	return bridge.JobIDFromIdempotencyKey(key)
 }
 
 func parseCmdArgs(args []string, strFlags map[string]*string, intFlags map[string]*int, boolFlags map[string]*bool) ([]string, error) {
@@ -374,7 +408,7 @@ func cmdRun(args []string) int {
 		}
 	}
 	pos, err := parseCmdArgs(gateway,
-		map[string]*string{"-key": &o.key, "-pipe": &o.pipe, "-cwd": &o.cwd, "-session": &o.session},
+		map[string]*string{"-key": &o.key, "-pipe": &o.pipe, "-cwd": &o.cwd, "-session": &o.session, "-idempotency-key": &o.idempotency},
 		map[string]*int{"-wait": &o.wait},
 		map[string]*bool{"-json": &o.jsonOut})
 	if err != nil {
@@ -399,10 +433,9 @@ func cmdRun(args []string) int {
 			cwd = wd
 		}
 	}
-	jobID, gerr := bridge.GenerateJobID()
+	jobID, gerr := resolveJobID(&o, gateway)
 	if gerr != nil {
-		fmt.Fprintf(os.Stderr, "gb: %v\n", gerr)
-		return bridge.ExitFailed
+		return usageError(gerr)
 	}
 	req := &bridge.ClientRequest{
 		Version: bridge.ProtocolVersion,
@@ -445,7 +478,7 @@ func cmdCall(args []string) int {
 		rest = append(rest, tok)
 	}
 	pos, err := parseCmdArgs(rest,
-		map[string]*string{"-key": &o.key, "-pipe": &o.pipe, "-cwd": &o.cwd, "-session": &o.session},
+		map[string]*string{"-key": &o.key, "-pipe": &o.pipe, "-cwd": &o.cwd, "-session": &o.session, "-idempotency-key": &o.idempotency},
 		map[string]*int{"-wait": &o.wait},
 		map[string]*bool{"-json": &o.jsonOut})
 	if err != nil {
@@ -487,10 +520,9 @@ func cmdCall(args []string) int {
 			cwd = wd
 		}
 	}
-	jobID, gerr := bridge.GenerateJobID()
+	jobID, gerr := resolveJobID(&o, rest)
 	if gerr != nil {
-		fmt.Fprintf(os.Stderr, "gb: %v\n", gerr)
-		return bridge.ExitFailed
+		return usageError(gerr)
 	}
 	req := &bridge.ClientRequest{
 		Version:   bridge.ProtocolVersion,
@@ -759,6 +791,100 @@ func (o *globalOpts) outputJobResponse(action string, resp *bridge.ProtocolRespo
 	return bridge.ExitCodeForResponse(action, resp.Status, resp.ExitCode, resp.ErrorCode)
 }
 
+// parseJobListRequest parses job.list flags (key/pipe/limit/filters/json).
+func parseJobListRequest(rest []string, o *globalOpts) (*bridge.ClientRequest, error) {
+	limit := 50
+	var cwd, tool, status, since string
+	pos, err := parseCmdArgs(rest,
+		map[string]*string{"-key": &o.key, "-pipe": &o.pipe, "-cwd": &cwd, "-tool": &tool, "-status": &status, "-since": &since},
+		map[string]*int{"-limit": &limit},
+		map[string]*bool{"-json": &o.jsonOut})
+	if err != nil {
+		return nil, err
+	}
+	if len(pos) > 0 {
+		return nil, errors.New("gb job list takes no positional arguments")
+	}
+	if limit < 1 || limit > 200 {
+		return nil, errors.New("--limit must be between 1 and 200")
+	}
+	status = strings.TrimSpace(status)
+	if status != "" && !bridge.ValidJobStatus(status) {
+		return nil, fmt.Errorf("unknown job status %q", status)
+	}
+	since = strings.TrimSpace(since)
+	if since != "" {
+		if _, err := bridge.ParseJobSince(since, time.Now()); err != nil {
+			return nil, err
+		}
+	}
+	return &bridge.ClientRequest{
+		Version: bridge.ProtocolVersion,
+		Action:  "job.list",
+		APIKey:  o.resolveToken(),
+		Limit:   limit,
+		Cwd:     strings.TrimSpace(cwd),
+		Tool:    strings.TrimSpace(tool),
+		Status:  status,
+		Since:   since,
+	}, nil
+}
+
+// parseJobStatusRequest parses job.status / job.wait flags, enforcing the
+// --offset / --tail mutual exclusion and tail bounds.
+func parseJobStatusRequest(action string, rest []string, o *globalOpts) (*bridge.ClientRequest, error) {
+	offset := 0
+	tail := 0
+	waitSec := 45
+	intFlags := map[string]*int{"-offset": &offset, "-tail": &tail}
+	if action == "job.wait" {
+		intFlags["-wait"] = &waitSec
+	}
+	pos, err := parseCmdArgs(rest,
+		map[string]*string{"-key": &o.key, "-pipe": &o.pipe},
+		intFlags,
+		map[string]*bool{"-json": &o.jsonOut})
+	if err != nil {
+		return nil, err
+	}
+	if len(pos) != 1 {
+		if action == "job.wait" {
+			return nil, errors.New("gb job wait requires <job_id>")
+		}
+		return nil, errors.New("gb job status requires <job_id>")
+	}
+	if action == "job.wait" && (waitSec < 0 || waitSec > 45) {
+		return nil, errors.New("-wait must be between 0 and 45 seconds")
+	}
+	offsetSet := flagNamePresent(rest, "-offset")
+	tailSet := flagNamePresent(rest, "-tail")
+	if offsetSet && tailSet {
+		return nil, errors.New("--tail and --offset are mutually exclusive")
+	}
+	if tailSet {
+		if tail < 1 || tail > bridge.MaxTailBytes {
+			return nil, fmt.Errorf("--tail must be between 1 and %d", bridge.MaxTailBytes)
+		}
+	} else if offset < 0 {
+		return nil, errors.New("--offset must be >= 0")
+	}
+	req := &bridge.ClientRequest{
+		Version: bridge.ProtocolVersion,
+		Action:  action,
+		APIKey:  o.resolveToken(),
+		JobID:   pos[0],
+	}
+	if tailSet {
+		req.Tail = tail
+	} else {
+		req.Offset = int64(offset)
+	}
+	if action == "job.wait" {
+		req.WaitSecs = waitSec
+	}
+	return req, nil
+}
+
 func cmdJob(args []string) int {
 	if len(args) == 0 || hasHelpFlag(args) {
 		fmt.Fprintln(os.Stderr, gbUsage)
@@ -772,11 +898,10 @@ func cmdJob(args []string) int {
 	o := globalOpts{}
 	switch sub {
 	case "list":
-		limit := 50
-		if _, err := parseCmdArgs(rest, map[string]*string{"-key": &o.key, "-pipe": &o.pipe}, map[string]*int{"-limit": &limit}, map[string]*bool{"-json": &o.jsonOut}); err != nil {
+		req, err := parseJobListRequest(rest, &o)
+		if err != nil {
 			return usageError(err)
 		}
-		req := &bridge.ClientRequest{Version: bridge.ProtocolVersion, Action: "job.list", APIKey: o.resolveToken(), Limit: limit}
 		resp, perr := o.exchange(o.resolvePipe(), req, 15*time.Second)
 		if perr != nil {
 			fmt.Fprintf(os.Stderr, "gb: pipe error: %v\n", perr)
@@ -802,48 +927,22 @@ func cmdJob(args []string) int {
 			fmt.Println("(no jobs)")
 		}
 		return 0
-	case "status":
-		offset := 0
-		pos, err := parseCmdArgs(rest, map[string]*string{"-key": &o.key, "-pipe": &o.pipe}, map[string]*int{"-offset": &offset}, map[string]*bool{"-json": &o.jsonOut})
+	case "status", "wait":
+		action := "job." + sub
+		req, err := parseJobStatusRequest(action, rest, &o)
 		if err != nil {
 			return usageError(err)
 		}
-		if len(pos) != 1 {
-			return usageError(errors.New("gb job status requires <job_id>"))
+		timeout := 10 * time.Second
+		if sub == "wait" {
+			timeout = time.Duration(req.WaitSecs+15) * time.Second
 		}
-		if offset < 0 {
-			return usageError(errors.New("--offset must be >= 0"))
-		}
-		req := &bridge.ClientRequest{Version: bridge.ProtocolVersion, Action: "job.status", APIKey: o.resolveToken(), JobID: pos[0], Offset: int64(offset)}
-		resp, perr := o.exchange(o.resolvePipe(), req, 10*time.Second)
+		resp, perr := o.exchange(o.resolvePipe(), req, timeout)
 		if perr != nil {
 			fmt.Fprintf(os.Stderr, "gb: pipe error: %v\n", perr)
 			return bridge.ExitCommError
 		}
-		return o.outputJobResponse("job.status", resp)
-	case "wait":
-		offset := 0
-		waitSec := 45
-		pos, err := parseCmdArgs(rest, map[string]*string{"-key": &o.key, "-pipe": &o.pipe}, map[string]*int{"-offset": &offset, "-wait": &waitSec}, map[string]*bool{"-json": &o.jsonOut})
-		if err != nil {
-			return usageError(err)
-		}
-		if len(pos) != 1 {
-			return usageError(errors.New("gb job wait requires <job_id>"))
-		}
-		if waitSec < 0 || waitSec > 45 {
-			return usageError(errors.New("-wait must be between 0 and 45 seconds"))
-		}
-		if offset < 0 {
-			return usageError(errors.New("--offset must be >= 0"))
-		}
-		req := &bridge.ClientRequest{Version: bridge.ProtocolVersion, Action: "job.wait", APIKey: o.resolveToken(), JobID: pos[0], Offset: int64(offset), WaitSecs: waitSec}
-		resp, perr := o.exchange(o.resolvePipe(), req, time.Duration(waitSec+15)*time.Second)
-		if perr != nil {
-			fmt.Fprintf(os.Stderr, "gb: pipe error: %v\n", perr)
-			return bridge.ExitCommError
-		}
-		return o.outputJobResponse("job.wait", resp)
+		return o.outputJobResponse(action, resp)
 	case "cancel":
 		pos, err := parseCmdArgs(rest, map[string]*string{"-key": &o.key, "-pipe": &o.pipe}, nil, map[string]*bool{"-json": &o.jsonOut})
 		if err != nil {
