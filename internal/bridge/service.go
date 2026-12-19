@@ -1643,6 +1643,10 @@ func (s *Service) RefreshMCP(id string) (MCPServerDTO, error) {
 	if sc == nil {
 		return MCPServerDTO{}, fmt.Errorf("MCP server %q not found", id)
 	}
+	if !sc.Enabled {
+		s.auditAdd("mcp", "refresh", id, "server disabled", "", id)
+		return s.mcpServerDTOByID(id), fmt.Errorf("MCP server %q is disabled", id)
+	}
 	target, err := ResolveMCPServerTarget(*sc, s.secrets)
 	if err != nil {
 		s.auditAdd("mcp", "refresh", id, "resolve failed: "+err.Error(), "", id)
@@ -1650,46 +1654,65 @@ func (s *Service) RefreshMCP(id string) (MCPServerDTO, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	res, rerr := s.mcp.Refresh(ctx, target)
+	res, rerr := s.mcp.RefreshWithPrepare(ctx, target, func(r MCPRefreshResult) ([]string, error) {
+		return s.mcpRefreshPrepare(id, r)
+	})
 	if rerr != nil {
 		s.auditAdd("mcp", "refresh", id, "failed: "+rerr.Error(), "", id)
 		return s.mcpServerDTOByID(id), rerr
 	}
+	s.updateSchemaCache(id, res.Tools)
+	s.auditAdd("mcp", "refresh", id, fmt.Sprintf("%d tools", len(res.Tools)), "", id)
+	return s.mcpServerDTOByID(id), nil
+}
+
+// mcpRefreshPrepare runs after discovery and before publication. It tightens
+// policies (tighten=true) for added/changed/quarantined tools and re-checks
+// that the server is still enabled inside the config mutation lock, so a
+// concurrent SetMCPEnabled(false) aborts publication and closes the candidate.
+func (s *Service) mcpRefreshPrepare(id string, r MCPRefreshResult) ([]string, error) {
 	prev := s.schemaCacheFor(id)
 	added := map[string]bool{}
 	changed := map[string]bool{}
-	for _, t := range res.Tools {
+	for _, t := range r.Tools {
 		if h, ok := prev[t.Name]; !ok {
 			added[t.Name] = true
 		} else if h != t.SchemaHash {
 			changed[t.Name] = true
 		}
+		if t.SchemaInvalid {
+			changed[t.Name] = true
+		}
 	}
-	for _, n := range res.Added {
+	for _, n := range r.Added {
 		if _, ok := prev[n]; !ok {
 			added[n] = true
 		}
 	}
-	for _, n := range res.SchemaChanged {
+	for _, n := range r.SchemaChanged {
 		changed[n] = true
 	}
-	if err := s.mutateConfig(func(c *Config) error {
+	tighten := len(added) > 0 || len(changed) > 0
+	err := s.mutateConfig(func(c *Config) error {
 		for i := range c.MCPServers {
 			if c.MCPServers[i].ID != id {
 				continue
 			}
 			srv := &c.MCPServers[i]
-			oldRules := map[string]string{}
-			for _, r := range srv.Tools {
-				oldRules[r.Name] = r.Policy
+			if !srv.Enabled {
+				return fmt.Errorf("MCP server %q is disabled", id)
 			}
-			newTools := make([]MCPToolConfig, 0, len(res.Tools))
-			for _, t := range res.Tools {
+			oldRules := map[string]string{}
+			for _, rule := range srv.Tools {
+				oldRules[rule.Name] = rule.Policy
+			}
+			newTools := make([]MCPToolConfig, 0, len(r.Tools))
+			for _, t := range r.Tools {
 				pol := oldRules[t.Name]
 				if pol == "" {
 					pol = PolicyDeny
 				}
-				if added[t.Name] || changed[t.Name] {
+				if added[t.Name] || changed[t.Name] || t.SchemaInvalid {
 					pol = PolicyDeny
 				}
 				newTools = append(newTools, MCPToolConfig{Name: t.Name, Policy: pol})
@@ -1698,12 +1721,17 @@ func (s *Service) RefreshMCP(id string) (MCPServerDTO, error) {
 			return nil
 		}
 		return fmt.Errorf("MCP server %q not found", id)
-	}, false); err != nil {
-		return s.mcpServerDTOByID(id), err
+	}, tighten)
+	if err != nil {
+		return nil, err
 	}
-	s.updateSchemaCache(id, res.Tools)
-	s.auditAdd("mcp", "refresh", id, fmt.Sprintf("%d tools", len(res.Tools)), "", id)
-	return s.mcpServerDTOByID(id), nil
+	extra := make([]string, 0, len(changed))
+	for _, t := range r.Tools {
+		if changed[t.Name] {
+			extra = append(extra, t.Name)
+		}
+	}
+	return extra, nil
 }
 
 func (s *Service) schemaCacheFor(id string) map[string]string {
@@ -1859,12 +1887,13 @@ func (s *Service) mcpServerDTO(cfg MCPServerConfig) MCPServerDTO {
 			pol = PolicyDeny
 		}
 		dto.Tools = append(dto.Tools, MCPToolDTO{
-			Name:        t.Name,
-			Title:       t.Title,
-			Description: t.Description,
-			Policy:      pol,
-			Schema:      append(json.RawMessage(nil), t.SchemaRaw...),
-			SchemaHash:  t.SchemaHash,
+			Name:          t.Name,
+			Title:         t.Title,
+			Description:   t.Description,
+			Policy:        pol,
+			Schema:        append(json.RawMessage(nil), t.SchemaRaw...),
+			SchemaHash:    t.SchemaHash,
+			SchemaChanged: t.SchemaChanged,
 		})
 	}
 	return dto
