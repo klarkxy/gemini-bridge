@@ -6,7 +6,7 @@ import "errors"
 
 type rejectingVerifier struct{}
 
-func newWindowsPeerVerifier(expectedGBPath, expectedGBIdentity string) PeerVerifier {
+func newWindowsPeerVerifier(clients []AuthClient) PeerVerifier {
 	return rejectingVerifier{}
 }
 

@@ -314,65 +314,97 @@ func mustIdent(t *testing.T, p string) string {
 func TestPeerVerifierBranches(t *testing.T) {
 	exe := writeFakeExe(t, "gb.exe", "gb-binary-1")
 	ident := mustIdent(t, exe)
+	exe2 := writeFakeExe(t, "gb2.exe", "gb-binary-2")
+	ident2 := mustIdent(t, exe2)
 	other := writeFakeExe(t, "other.exe", "other-binary")
 	userSID := "S-1-5-21-1000"
-	v := &windowsPeerVerifier{
-		expectedGBPath:     normalizePeerPath(exe),
-		expectedGBIdentity: ident,
-		expectedUserSID:    userSID,
-		identityFn:         FileIdentity,
+	newVerifier := func(clients []AuthClient, sid string) *windowsPeerVerifier {
+		v := &windowsPeerVerifier{
+			expectedClients: map[string]string{},
+			expectedUserSID: sid,
+			identityFn:      FileIdentity,
+		}
+		for _, cl := range clients {
+			if p := normalizePeerPath(cl.Path); p != "" {
+				v.expectedClients[strings.ToLower(p)] = cl.Identity
+			}
+		}
+		return v
 	}
-	withQuery := func(pid uint32, img, sid string, isAC bool, qerr error) {
+	queryFor := func(v *windowsPeerVerifier, pid uint32, img, sid string, isAC bool, qerr error) {
 		v.query = func(handle uintptr) (uint32, string, string, bool, error) {
 			return pid, img, sid, isAC, qerr
 		}
 	}
-	withQuery(1234, exe, userSID, true, nil)
-	if peer, err := v.VerifyData(1); err != nil || peer.PID != 1234 {
-		t.Fatalf("data success: peer=%+v err=%v", peer, err)
+	v := newVerifier([]AuthClient{{Path: exe, Identity: ident}, {Path: exe2, Identity: ident2}}, userSID)
+	// Both explicitly registered slots are accepted.
+	for _, img := range []string{exe, exe2} {
+		queryFor(v, 1234, img, userSID, true, nil)
+		if peer, err := v.VerifyData(1); err != nil || peer.PID != 1234 {
+			t.Fatalf("data success %s: peer=%+v err=%v", img, peer, err)
+		}
 	}
-	withQuery(1234, other, userSID, true, nil)
+	// Unregistered image path is rejected.
+	queryFor(v, 1234, other, userSID, true, nil)
+	if _, err := v.VerifyData(1); !errors.Is(err, ErrPeerRejected) || !strings.Contains(err.Error(), "registered") {
+		t.Fatalf("unregistered image: %v", err)
+	}
+	// Wrong or empty peer user SID is rejected (token UserSID is authoritative).
+	queryFor(v, 1234, exe, "S-1-5-21-9999", true, nil)
+	if _, err := v.VerifyData(1); !errors.Is(err, ErrPeerRejected) || !strings.Contains(err.Error(), "user mismatch") {
+		t.Fatalf("wrong user SID: %v", err)
+	}
+	queryFor(v, 1234, exe, "", true, nil)
 	if _, err := v.VerifyData(1); !errors.Is(err, ErrPeerRejected) {
-		t.Fatalf("wrong image: %v", err)
+		t.Fatalf("empty actual SID: %v", err)
 	}
-	withQuery(1234, exe, userSID, true, errors.New("process gone"))
+	// Missing expected user SID fails closed.
+	vNoSID := newVerifier([]AuthClient{{Path: exe, Identity: ident}}, "")
+	queryFor(vNoSID, 1234, exe, userSID, true, nil)
+	if _, err := vNoSID.VerifyData(1); !errors.Is(err, ErrPeerRejected) {
+		t.Fatalf("empty expected SID: %v", err)
+	}
+	// Missing recorded identity fails closed instead of skipping hash checks.
+	vNoIdent := newVerifier([]AuthClient{{Path: exe, Identity: ""}}, userSID)
+	queryFor(vNoIdent, 1234, exe, userSID, true, nil)
+	if _, err := vNoIdent.VerifyData(1); !errors.Is(err, ErrPeerRejected) || !strings.Contains(err.Error(), "identity is not recorded") {
+		t.Fatalf("empty recorded identity: %v", err)
+	}
+	// No registered slot at all fails closed.
+	vNone := newVerifier(nil, userSID)
+	queryFor(vNone, 1234, exe, userSID, true, nil)
+	if _, err := vNone.VerifyData(1); !errors.Is(err, ErrPeerRejected) {
+		t.Fatalf("no registered slot: %v", err)
+	}
+	// Query error and empty image are rejected.
+	queryFor(v, 1234, exe, userSID, true, errors.New("process gone"))
 	if _, err := v.VerifyData(1); !errors.Is(err, ErrPeerRejected) {
 		t.Fatalf("query error: %v", err)
 	}
-	withQuery(1234, "", userSID, true, nil)
+	queryFor(v, 1234, "", userSID, true, nil)
 	if _, err := v.VerifyData(1); !errors.Is(err, ErrPeerRejected) {
 		t.Fatalf("empty image: %v", err)
 	}
-	v2 := &windowsPeerVerifier{
-		expectedGBPath:     normalizePeerPath(exe),
-		expectedGBIdentity: mustIdent(t, other),
-		expectedUserSID:    userSID,
-		identityFn:         FileIdentity,
-		query: func(uintptr) (uint32, string, string, bool, error) {
-			return 7, exe, userSID, false, nil
-		},
-	}
+	// Changed image identity is rejected.
+	v2 := newVerifier([]AuthClient{{Path: exe, Identity: mustIdent(t, other)}}, userSID)
+	queryFor(v2, 7, exe, userSID, false, nil)
 	if _, err := v2.VerifyData(1); !errors.Is(err, ErrPeerRejected) || !strings.Contains(err.Error(), "identity") {
 		t.Fatalf("identity changed: %v", err)
 	}
-	v3 := &windowsPeerVerifier{expectedGBPath: "", expectedUserSID: userSID, query: v.query, identityFn: FileIdentity}
-	if _, err := v3.VerifyData(1); !errors.Is(err, ErrPeerRejected) {
-		t.Fatalf("not installed: %v", err)
-	}
 	// Admin verification.
-	withQuery(99, exe, userSID, false, nil)
+	queryFor(v, 99, exe, userSID, false, nil)
 	if peer, err := v.VerifyAdmin(1); err != nil || peer.PID != 99 {
 		t.Fatalf("admin success: peer=%+v err=%v", peer, err)
 	}
-	withQuery(99, exe, userSID, true, nil)
+	queryFor(v, 99, exe, userSID, true, nil)
 	if _, err := v.VerifyAdmin(1); !errors.Is(err, ErrPeerRejected) {
 		t.Fatalf("admin appcontainer: %v", err)
 	}
-	withQuery(99, exe, "S-1-5-21-9999", false, nil)
+	queryFor(v, 99, exe, "S-1-5-21-9999", false, nil)
 	if _, err := v.VerifyAdmin(1); !errors.Is(err, ErrPeerRejected) {
 		t.Fatalf("admin wrong user: %v", err)
 	}
-	withQuery(99, exe, userSID, false, errors.New("gone"))
+	queryFor(v, 99, exe, userSID, false, errors.New("gone"))
 	if _, err := v.VerifyAdmin(1); !errors.Is(err, ErrPeerRejected) {
 		t.Fatalf("admin query error: %v", err)
 	}

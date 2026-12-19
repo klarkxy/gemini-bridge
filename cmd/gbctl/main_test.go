@@ -92,3 +92,19 @@ func TestCallDoesNotFallbackAfterRequestWritten(t *testing.T) {
 		t.Fatal("offline fallback must not mutate config after an uncertain pipe error")
 	}
 }
+
+func TestDoctorCommandOfflineReportsMissingSlots(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	g := &globals{configPath: cfgPath, installDir: filepath.Join(dir, "install")}
+	resp, err := g.call("doctor", nil)
+	if err != nil {
+		t.Fatalf("offline doctor: %v", err)
+	}
+	if resp.OK || resp.ErrorCode != "doctor_failed" {
+		t.Fatalf("doctor with no registered slots must fail explicitly: %+v", resp)
+	}
+	if resp.Doctor == nil || resp.Doctor.OK || len(resp.Doctor.Clients) != 0 || len(resp.Doctor.Issues) == 0 {
+		t.Fatalf("doctor report must explain the missing slot registration: %+v", resp.Doctor)
+	}
+}

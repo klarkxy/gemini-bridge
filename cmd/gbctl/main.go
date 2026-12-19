@@ -17,7 +17,8 @@ import (
 
 const gbctlUsage = `Usage: gbctl [-config PATH] [-install-dir DIR] [-json] <command>
 
-  install [--strict]
+  install [--strict] [--slot DIR]
+  doctor
   start | stop | status | arm | pause
   tool list
   tool add --id ID --exe ABS_PATH [--preset NAME] [--single] [--timeout SECS]
@@ -102,11 +103,25 @@ func run(args []string) int {
 	}
 	switch args[0] {
 	case "install":
-		_, _, bools, _, err := parseFlex(args[1:], nil, nil, strSet("strict"))
+		vals, _, bools, _, err := parseFlex(args[1:], strSet("slot", "install-dir"), nil, strSet("strict"))
 		if err != nil {
 			return usageError(err)
 		}
-		return g.runAndPrint("install", &bridge.AdminParams{Strict: bools["strict"]})
+		// Explicit slot selection: --slot DIR or --install-dir DIR appends or
+		// refreshes exactly that registered slot; the default stays the single
+		// configured install dir.
+		slotDir := firstNonEmpty(vals["slot"], []string{vals["install-dir"], g.installDir})
+		if slotDir != "" {
+			abs, aerr := filepath.Abs(slotDir)
+			if aerr != nil {
+				return usageError(fmt.Errorf("resolve install slot dir: %w", aerr))
+			}
+			slotDir = abs
+			g.installDir = abs
+		}
+		return g.runAndPrint("install", &bridge.AdminParams{Strict: bools["strict"], Slot: slotDir})
+	case "doctor":
+		return g.runAndPrint("doctor", nil)
 	case "start":
 		return cmdStart(g)
 	case "stop":
@@ -299,6 +314,9 @@ func (g *globals) runAndPrint(action string, params *bridge.AdminParams) int {
 		return 1
 	}
 	if !resp.OK {
+		if resp.Doctor != nil {
+			printDoctor(*resp.Doctor)
+		}
 		fmt.Fprintf(os.Stderr, "gbctl: %s failed (%s): %s\n", action, resp.ErrorCode, resp.Error)
 		if resp.ErrorCode == bridge.ErrCodeInvalidRequest || resp.ErrorCode == bridge.ErrCodeUnknownAction {
 			return 2
@@ -366,6 +384,10 @@ func printAdminHuman(action string, resp *bridge.AdminResponse) {
 		fmt.Println("MCP server removed")
 	case "secret.set":
 		fmt.Println("secret stored")
+	case "doctor":
+		if resp.Doctor != nil {
+			printDoctor(*resp.Doctor)
+		}
 	case "workspace.list", "workspace.add", "workspace.remove", "workspace.set-default":
 		if resp.Workspace != nil {
 			printWorkspace(*resp.Workspace)
@@ -502,7 +524,27 @@ func printAuth(a bridge.AuthDTO) {
 		fmt.Printf("token_path: %s\n", a.TokenPath)
 	}
 	fmt.Printf("client: installed=%v path=%s identity=%s state=%s\n", a.ClientInstalled, a.ClientPath, a.ClientIdentity, a.ClientIdentityState)
+	if len(a.Clients) > 0 {
+		fmt.Printf("client slots: %d\n", len(a.Clients))
+		for _, cl := range a.Clients {
+			fmt.Printf("  - path=%s installed=%v identity_state=%s token_deployed=%v token_path=%s\n",
+				cl.Path, cl.Installed, cl.IdentityState, cl.TokenDeployed, cl.TokenPath)
+		}
+	}
 	fmt.Printf("blocked auth attempts: %d\n", a.Stats.BlockedCount)
+}
+
+func printDoctor(d bridge.DoctorDTO) {
+	fmt.Printf("doctor: ok=%v strict=%v slots=%d\n", d.OK, d.Strict, len(d.Clients))
+	for _, cl := range d.Clients {
+		fmt.Printf("  [%s] %s (identity=%s token=%s)\n", map[bool]string{true: "OK", false: "FAIL"}[cl.OK], cl.Path, cl.IdentityState, cl.TokenState)
+		for _, issue := range cl.Issues {
+			fmt.Printf("      - %s\n", issue)
+		}
+	}
+	for _, issue := range d.Issues {
+		fmt.Printf("  - %s\n", issue)
+	}
 }
 
 func printJobList(jobs []bridge.JobDTO) {

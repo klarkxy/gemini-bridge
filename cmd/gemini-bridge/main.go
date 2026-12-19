@@ -22,14 +22,16 @@ func main() {
 		StartHidden: *startHidden,
 		InstallDir:  *installDir,
 	})
+	openFault := ""
 	if openErr == nil {
 		if serr := svc.Start(); serr != nil {
 			svc.SetFault(serr.Error())
 		}
 	} else {
+		openFault = openErr.Error()
 		log.Printf("gemini-bridge: %v", openErr)
 	}
-	app := desktop.New(svc)
+	app := desktop.NewWithFault(svc, openFault)
 	if err := app.Run(); err != nil {
 		log.Printf("gemini-bridge: %v", err)
 		os.Exit(1)

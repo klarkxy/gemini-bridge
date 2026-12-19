@@ -15,23 +15,22 @@ import (
 type peerQueryFunc func(handle uintptr) (pid uint32, imagePath string, userSID string, isAppContainer bool, err error)
 
 type windowsPeerVerifier struct {
-	mu                 sync.RWMutex
-	expectedGBPath     string
-	expectedGBIdentity string
-	expectedUserSID    string
-	query              peerQueryFunc
-	identityFn         func(path string) (string, error)
+	mu              sync.RWMutex
+	expectedClients map[string]string // normalized lower-case exe path -> recorded identity
+	expectedUserSID string
+	query           peerQueryFunc
+	identityFn      func(path string) (string, error)
 }
 
-func newWindowsPeerVerifier(expectedGBPath, expectedGBIdentity string) PeerVerifier {
+func newWindowsPeerVerifier(clients []AuthClient) PeerVerifier {
 	sid, _ := currentUserSID()
-	return &windowsPeerVerifier{
-		expectedGBPath:     normalizePeerPath(expectedGBPath),
-		expectedGBIdentity: expectedGBIdentity,
-		expectedUserSID:    sid,
-		query:              queryPeerProcess,
-		identityFn:         FileIdentity,
+	v := &windowsPeerVerifier{
+		expectedUserSID: sid,
+		query:           queryPeerProcess,
+		identityFn:      FileIdentity,
 	}
+	v.setExpectedClients(clients)
+	return v
 }
 
 func normalizePeerPath(p string) string {
@@ -45,15 +44,24 @@ func normalizePeerPath(p string) string {
 	return filepath.Clean(stripWinDevicePrefix(p))
 }
 
-func (v *windowsPeerVerifier) setExpectedGB(path, identity string) {
+func (v *windowsPeerVerifier) setExpectedClients(clients []AuthClient) {
+	next := make(map[string]string, len(clients))
+	for _, cl := range clients {
+		p := normalizePeerPath(cl.Path)
+		if p == "" {
+			continue
+		}
+		next[strings.ToLower(p)] = cl.Identity
+	}
 	v.mu.Lock()
-	v.expectedGBPath = normalizePeerPath(path)
-	v.expectedGBIdentity = identity
+	v.expectedClients = next
 	v.mu.Unlock()
 }
 
-// VerifyData requires the connector to be the installed gb.exe image with an
-// unchanged program identity.
+// VerifyData fails closed: the connector must be a registered gb.exe slot of
+// the expected host user with a recorded, unchanged program identity. An empty
+// expected user SID, an empty peer SID, an unregistered path, a missing recorded
+// identity or a changed image all reject the data-plane connection.
 func (v *windowsPeerVerifier) VerifyData(handle uintptr) (PeerIdentity, error) {
 	pid, img, sid, isAC, err := v.query(handle)
 	if err != nil {
@@ -61,22 +69,31 @@ func (v *windowsPeerVerifier) VerifyData(handle uintptr) (PeerIdentity, error) {
 	}
 	peer := PeerIdentity{PID: pid, ImagePath: normalizePeerPath(img), UserSID: sid, IsAppContainer: isAC}
 	v.mu.RLock()
-	expPath, expIdent := v.expectedGBPath, v.expectedGBIdentity
+	expUser := v.expectedUserSID
+	clients := v.expectedClients
 	v.mu.RUnlock()
-	if expPath == "" {
-		return peer, fmt.Errorf("%w: gb client is not installed (auth.client_path is empty)", ErrPeerRejected)
+	if expUser == "" || sid == "" || sid != expUser {
+		return peer, fmt.Errorf("%w: data client user mismatch (got %q)", ErrPeerRejected, sid)
 	}
-	if !strings.EqualFold(peer.ImagePath, expPath) {
-		return peer, fmt.Errorf("%w: unexpected client image %q (expected %q)", ErrPeerRejected, peer.ImagePath, expPath)
+	if len(clients) == 0 {
+		return peer, fmt.Errorf("%w: no gb client slot is registered (auth.clients is empty)", ErrPeerRejected)
 	}
-	if expIdent != "" {
-		current, ierr := v.identityFn(peer.ImagePath)
-		if ierr != nil {
-			return peer, fmt.Errorf("%w: cannot identify client image: %v", ErrPeerRejected, ierr)
-		}
-		if current != expIdent {
-			return peer, fmt.Errorf("%w: installed client identity changed; reinstall gb.exe", ErrPeerRejected)
-		}
+	if peer.ImagePath == "" {
+		return peer, fmt.Errorf("%w: empty client image path", ErrPeerRejected)
+	}
+	expIdent, ok := clients[strings.ToLower(peer.ImagePath)]
+	if !ok {
+		return peer, fmt.Errorf("%w: unexpected client image %q (not a registered slot)", ErrPeerRejected, peer.ImagePath)
+	}
+	if expIdent == "" {
+		return peer, fmt.Errorf("%w: client identity is not recorded for %q; reinstall gb.exe", ErrPeerRejected, peer.ImagePath)
+	}
+	current, ierr := v.identityFn(peer.ImagePath)
+	if ierr != nil {
+		return peer, fmt.Errorf("%w: cannot identify client image: %v", ErrPeerRejected, ierr)
+	}
+	if current != expIdent {
+		return peer, fmt.Errorf("%w: installed client identity changed; reinstall gb.exe", ErrPeerRejected)
 	}
 	return peer, nil
 }
@@ -94,7 +111,7 @@ func (v *windowsPeerVerifier) VerifyAdmin(handle uintptr) (PeerIdentity, error) 
 	v.mu.RLock()
 	exp := v.expectedUserSID
 	v.mu.RUnlock()
-	if exp == "" || sid != exp {
+	if exp == "" || sid == "" || sid != exp {
 		return peer, fmt.Errorf("%w: admin client user mismatch", ErrPeerRejected)
 	}
 	return peer, nil

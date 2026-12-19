@@ -308,3 +308,81 @@ func TestPipeOverLimitResponseRejectedAndDialClassification(t *testing.T) {
 		t.Fatal("line over limit must be rejected")
 	}
 }
+
+// TestNamedPipeClientCloseUnblocksReadWrite is the N1 regression test: a real
+// named pipe client whose read or write is blocked must be released promptly by
+// Close (Go 1.27.3 cancels pending pipe I/O inside poll.FD.Close), and the
+// helper goroutines spawned by readLineLimited / writeWithTimeout must exit.
+func TestNamedPipeClientCloseUnblocksReadWrite(t *testing.T) {
+	handlerStarted := make(chan struct{}, 8)
+	_, name := startRawPipe(t, func(ctx context.Context, peer PeerIdentity, raw []byte) []byte {
+		select {
+		case handlerStarted <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return []byte(`{"version":2,"ok":true}`)
+	})
+
+	// Blocked read.
+	conn, err := DialPipe(name, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial for read test: %v", err)
+	}
+	readDone := make(chan error, 1)
+	go func() {
+		_, rerr := readLineLimited(conn, 64*1024, 30*time.Second)
+		readDone <- rerr
+	}()
+	time.Sleep(100 * time.Millisecond)
+	closeStart := time.Now()
+	if err := conn.Close(); err != nil {
+		t.Fatalf("close after blocked read: %v", err)
+	}
+	if d := time.Since(closeStart); d > 2*time.Second {
+		t.Fatalf("Close blocked %v with a pending read", d)
+	}
+	select {
+	case rerr := <-readDone:
+		if rerr == nil {
+			t.Fatal("blocked read must fail after close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("readLineLimited goroutine did not exit after Close")
+	}
+
+	// Blocked write: start the handler (which stops reading), then write far
+	// more than the 64 KiB pipe buffer.
+	conn2, err := DialPipe(name, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial for write test: %v", err)
+	}
+	if werr := writeWithTimeout(conn2, []byte("hello\n"), 2*time.Second); werr != nil {
+		t.Fatalf("small write: %v", werr)
+	}
+	select {
+	case <-handlerStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server handler did not start")
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- writeWithTimeout(conn2, make([]byte, 1024*1024), 30*time.Second)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	closeStart = time.Now()
+	if err := conn2.Close(); err != nil {
+		t.Fatalf("close after blocked write: %v", err)
+	}
+	if d := time.Since(closeStart); d > 2*time.Second {
+		t.Fatalf("Close blocked %v with a pending write", d)
+	}
+	select {
+	case werr := <-writeDone:
+		if werr == nil {
+			t.Fatal("blocked write must fail after close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("writeWithTimeout goroutine did not exit after Close")
+	}
+}

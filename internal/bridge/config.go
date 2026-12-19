@@ -54,11 +54,28 @@ type Config struct {
 	MCPServers  []MCPServerConfig `json:"mcp_servers"`
 }
 
+// AuthClient is one explicitly registered gb.exe slot. Path is an absolute
+// native executable path and Identity is the recorded FileIdentity at install
+// time. Wildcards are never accepted: every slot is an exact file.
+type AuthClient struct {
+	Path     string `json:"path"`
+	Identity string `json:"identity,omitempty"`
+}
+
+// MaxAuthClients bounds the number of explicitly registered client slots.
+const MaxAuthClients = 32
+
 type AuthConfig struct {
-	Strict         bool   `json:"strict"`
-	TokenRef       string `json:"token_ref"`
-	AdminTokenRef  string `json:"admin_token_ref,omitempty"`
-	ClientPath     string `json:"client_path"`
+	Strict        bool   `json:"strict"`
+	TokenRef      string `json:"token_ref"`
+	AdminTokenRef string `json:"admin_token_ref,omitempty"`
+	// Clients lists every authorized gb.exe slot. Each slot shares the same
+	// data token / Principal but is verified independently (exact path, host
+	// user SID and real-time image identity).
+	Clients []AuthClient `json:"clients"`
+	// Legacy single-slot fields, read for lossless migration to Clients and
+	// never written once migrated.
+	ClientPath     string `json:"client_path,omitempty"`
 	ClientIdentity string `json:"client_identity,omitempty"`
 }
 
@@ -182,6 +199,9 @@ func ApplyConfigDefaults(cfg *Config) {
 	}
 	if cfg.Limits.OutputBytesTotal <= 0 {
 		cfg.Limits.OutputBytesTotal = d.OutputBytesTotal
+	}
+	if cfg.Auth.Clients == nil {
+		cfg.Auth.Clients = []AuthClient{}
 	}
 	if cfg.Tools == nil {
 		cfg.Tools = []ToolConfig{}
@@ -347,13 +367,35 @@ func ValidateConfig(cfg *Config) error {
 	if cfg.Auth.AdminTokenRef != "" && !ValidSecretRef(cfg.Auth.AdminTokenRef) {
 		return fmt.Errorf("invalid auth.admin_token_ref %q", cfg.Auth.AdminTokenRef)
 	}
-	if cfg.Auth.ClientPath != "" {
-		if !filepath.IsAbs(cfg.Auth.ClientPath) {
-			return fmt.Errorf("auth.client_path must be absolute: %q", cfg.Auth.ClientPath)
+	if cfg.Auth.ClientPath != "" || cfg.Auth.ClientIdentity != "" {
+		return fmt.Errorf("auth.client_path/client_identity are deprecated; register slots in auth.clients[]")
+	}
+	if len(cfg.Auth.Clients) > MaxAuthClients {
+		return fmt.Errorf("auth.clients has too many slots: %d (max %d)", len(cfg.Auth.Clients), MaxAuthClients)
+	}
+	seenClients := map[string]bool{}
+	for i, cl := range cfg.Auth.Clients {
+		p := cl.Path
+		if p == "" || p != strings.TrimSpace(p) {
+			return fmt.Errorf("auth.clients[%d].path must be a non-empty absolute path without surrounding whitespace: %q", i, p)
 		}
-		if IsShellWrapperExt(cfg.Auth.ClientPath) {
-			return fmt.Errorf("auth.client_path must not be a shell wrapper: %q", cfg.Auth.ClientPath)
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("auth.clients[%d].path must be absolute: %q", i, p)
 		}
+		if strings.ContainsAny(p, "*?") {
+			return fmt.Errorf("auth.clients[%d].path must not contain wildcards: %q", i, p)
+		}
+		if strings.ContainsAny(p, "<>\"|\x00") {
+			return fmt.Errorf("auth.clients[%d].path contains invalid characters: %q", i, p)
+		}
+		if IsShellWrapperExt(p) {
+			return fmt.Errorf("auth.clients[%d].path must not be a shell wrapper: %q", i, p)
+		}
+		key := strings.ToLower(filepath.Clean(p))
+		if seenClients[key] {
+			return fmt.Errorf("duplicate auth.clients path: %q", p)
+		}
+		seenClients[key] = true
 	}
 
 	l := cfg.Limits
@@ -585,11 +627,50 @@ func LoadConfigFile(path string, store SecretStore) (cfg *Config, migrated bool,
 	if c.Revision <= 0 {
 		c.Revision = 1
 	}
+	authMigrated, aerr := migrateLegacyAuthClient(&c)
+	if aerr != nil {
+		return nil, false, fmt.Errorf("config validation failed: %w", aerr)
+	}
 	ApplyConfigDefaults(&c)
 	if err := ValidateConfig(&c); err != nil {
 		return nil, false, fmt.Errorf("config validation failed: %w", err)
 	}
+	if authMigrated {
+		// Lossless upgrade of the legacy single-slot auth fields: keep a
+		// byte-exact backup, then persist the new auth.clients[] layout.
+		backup := path + ".auth-clients.bak"
+		if _, statErr := os.Stat(backup); statErr == nil {
+			backup = fmt.Sprintf("%s.auth-clients.%d.bak", path, time.Now().UnixNano())
+		}
+		if werr := os.WriteFile(backup, data, 0o600); werr != nil {
+			return nil, false, fmt.Errorf("backup legacy auth config: %w", werr)
+		}
+		_ = protectFileOwnerOnly(backup)
+		if serr := SaveConfig(path, &c); serr != nil {
+			return nil, false, fmt.Errorf("save migrated auth.clients: %w", serr)
+		}
+		return &c, true, nil
+	}
 	return &c, false, nil
+}
+
+// migrateLegacyAuthClient converts the legacy single auth.client_path /
+// auth.client_identity pair into one auth.clients[] record. It is lossless:
+// the same exact path and identity are preserved.
+func migrateLegacyAuthClient(c *Config) (bool, error) {
+	if c.Auth.ClientPath == "" && c.Auth.ClientIdentity == "" {
+		return false, nil
+	}
+	if len(c.Auth.Clients) > 0 {
+		return false, errors.New("auth.client_path/client_identity cannot be combined with auth.clients")
+	}
+	if c.Auth.ClientPath == "" {
+		return false, errors.New("auth.client_identity requires auth.client_path")
+	}
+	c.Auth.Clients = []AuthClient{{Path: c.Auth.ClientPath, Identity: c.Auth.ClientIdentity}}
+	c.Auth.ClientPath = ""
+	c.Auth.ClientIdentity = ""
+	return true, nil
 }
 
 type legacyConfig struct {
