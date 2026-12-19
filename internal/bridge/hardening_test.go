@@ -298,6 +298,11 @@ func TestN4SqliteDotCommandsAndSearchPathValidation(t *testing.T) {
 		{"-e", `\d+`, "pattern", e.root},
 		{"--files", e.root},
 		{"-g", "*.go", "pattern", "."},
+		// --ignore-file supplies ignore rules, not the pattern: the first
+		// positional argument stays the regex (even when it looks like a
+		// path) and must not be validated as a workspace path.
+		{"--ignore-file", ".rgignore", `/api/v1`, "."},
+		{"--ignore-file=.rgignore", `..\.go`, "."},
 	} {
 		if v := e.eval(t, "rg", argv, e.root); v.Decision != PolicyAllow {
 			t.Fatalf("rg legitimate %v: %+v", argv, v)

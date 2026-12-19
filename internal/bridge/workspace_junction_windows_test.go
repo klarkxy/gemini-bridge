@@ -12,15 +12,10 @@ import (
 
 func newPRATestDir(t *testing.T, tag string) string {
 	t.Helper()
-	base := `H:\Temp`
-	if err := os.MkdirAll(base, 0o755); err != nil {
-		t.Fatalf("create H:\\Temp: %v", err)
+	dir := filepath.Join(t.TempDir(), tag)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("create temp dir: %v", err)
 	}
-	dir, err := os.MkdirTemp(base, "gb-pr-a-test-"+tag+"-")
-	if err != nil {
-		t.Fatalf("create temp dir under H:\\Temp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
 }
 

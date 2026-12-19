@@ -1597,9 +1597,10 @@ func rgValidateArgs(args []string, cwd string, roots []string) (string, string) 
 				case "--files":
 					filesMode = true
 					continue
-				case "--regexp":
-					explicitPattern = true
-				case "--file", "--ignore-file":
+				case "--regexp", "--file":
+					// Only --regexp and --file supply the search pattern;
+					// --ignore-file supplies ignore rules and must leave the
+					// first positional argument as the pattern.
 					explicitPattern = true
 				}
 				if name == "--file" || name == "--ignore-file" {
