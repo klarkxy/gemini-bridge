@@ -1137,7 +1137,7 @@ func (s *Service) SetToolEnabled(id string, enabled bool) error {
 				continue
 			}
 			if enabled {
-				cur, ierr := s.cachedIdentity(t.Executable)
+				cur, ierr := FileIdentity(t.Executable)
 				if ierr != nil {
 					return fmt.Errorf("executable missing: %v", ierr)
 				}
@@ -1331,7 +1331,7 @@ func (s *Service) ExpandToolGroup(id string, groupPath []string) ([]CommandInfo,
 		}
 		return s.commandInfosFor(id, nil), nil
 	}
-	identity, err := s.cachedIdentity(tool.Executable)
+	identity, err := FileIdentity(tool.Executable)
 	if err != nil {
 		return nil, fmt.Errorf("executable missing or unreadable: %w", err)
 	}

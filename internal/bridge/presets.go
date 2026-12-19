@@ -27,6 +27,14 @@ type Preset struct {
 	HardDenyPaths [][]string
 	HardDenyFlags []string
 	ValidateArgs  func(args []string, cwd string, roots []string) (errCode, msg string)
+	// shortValue reports whether short option byte c consumes a value inside a
+	// combined short-option cluster (e.g. fd's -d/-t/-e) so hard-denied flags
+	// are matched against real option characters only.
+	shortValue func(byte) bool
+}
+
+func shortValueIn(set string) func(byte) bool {
+	return func(c byte) bool { return strings.IndexByte(set, c) >= 0 }
 }
 
 func cmdPaths(list ...string) [][]string {
@@ -108,6 +116,7 @@ func init() {
 		HardDenyPaths: cmdPaths("credential", "credential-store", "credential-cache", "config", "send-email", "daemon", "shell", "filter-branch", "submodule", "update-server-info"),
 		HardDenyFlags: []string{"-c", "--config-env", "--upload-pack", "--receive-pack", "--exec", "--exec-path", "--git-dir", "--work-tree", "--config", "--namespace", "--super-prefix", "--template", "--separate-git-dir"},
 		ValidateArgs:  gitValidateArgs,
+		shortValue:    shortValueIn("mFbBCt"),
 	})
 	registerPreset(Preset{
 		ID:          "docker",
@@ -156,6 +165,7 @@ func init() {
 		HardDenyPaths: cmdPaths("exec", "proxy", "port-forward", "cp", "config", "auth", "certificate", "plugin", "run", "debug", "attach"),
 		HardDenyFlags: []string{"--kubeconfig", "--token", "--client-key", "--client-certificate", kubectlPassFlag, "--username", "--as", "--as-group", "--as-uid", "--server", "-s", "--insecure-skip-tls-verify", "--context", "--cluster", "--user", "--raw", "--overrides", "--exec-command", "--exec-api-version", "--certificate-authority", "--tls-server-name"},
 		ValidateArgs:  kubectlValidateArgs,
+		shortValue:    shortValueIn("nscvfkoLl"),
 	})
 	registerPreset(Preset{
 		ID:          "cloudflared",
@@ -304,6 +314,7 @@ func init() {
 		Description:   "ripgrep 文本搜索（单命令）",
 		SingleCommand: true,
 		HardDenyFlags: []string{"--pre", "--pre-glob"},
+		ValidateArgs:  rgValidateArgs,
 	})
 	registerPreset(Preset{
 		ID:            "fd",
@@ -311,6 +322,8 @@ func init() {
 		Description:   "fd 文件查找（单命令）",
 		SingleCommand: true,
 		HardDenyFlags: []string{"-x", "--exec", "--exec-batch", "-X"},
+		ValidateArgs:  fdValidateArgs,
+		shortValue:    shortValueIn("dEteSxXcjC"),
 	})
 	registerPreset(Preset{
 		ID:            "jq",
@@ -333,6 +346,7 @@ func init() {
 		SingleCommand: true,
 		HardDenyFlags: curlHardDeniedFlags,
 		ValidateArgs:  curlValidateArgs,
+		shortValue:    func(c byte) bool { return curlValueShort[c] },
 	})
 	registerPreset(Preset{
 		ID:            "sqlite3",
@@ -442,16 +456,56 @@ func IsHardDeniedCommand(presetName string, path []string) (bool, string) {
 
 // MatchDenyFlag scans args (including after --) for any blocked flag form.
 func MatchDenyFlag(args []string, flags []string) (matchedArg, matchedFlag string, ok bool) {
+	return matchDenyFlags(args, flags, nil)
+}
+
+// matchDenyFlags supports preset-aware short-option cluster semantics.
+// shortValue reports which short letters consume the remainder of a cluster
+// (or the next argument) as a value; those letters stop option scanning so
+// values such as -tx (fd type filter) or -oL (curl output file) are not
+// misclassified as denied flags. Short clusters have no length or letters-only
+// restriction, so -1x, -Ix=calc.exe and -HIpLsuvx are all caught.
+func matchDenyFlags(args []string, flags []string, shortValue func(byte) bool) (matchedArg, matchedFlag string, ok bool) {
+	longFlags := make([]string, 0, len(flags))
+	shortDenied := make(map[byte]string, 4)
+	for _, flag := range flags {
+		if flag == "" {
+			continue
+		}
+		if strings.HasPrefix(flag, "--") || len(flag) > 2 {
+			longFlags = append(longFlags, flag)
+			continue
+		}
+		if len(flag) == 2 && flag[0] == '-' && flag[1] != '-' {
+			shortDenied[flag[1]] = flag
+		}
+	}
 	for _, arg := range args {
 		if arg == "--" || arg == "" {
 			continue
 		}
-		for _, flag := range flags {
-			if flag == "" {
-				continue
-			}
+		// Long options and multi-character single-dash options (Go style).
+		for _, flag := range longFlags {
 			if matchFlagForm(arg, flag) {
 				return arg, flag, true
+			}
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" || strings.HasPrefix(arg, "--") {
+			continue
+		}
+		// Parse a single-dash short-option cluster left to right.
+		body := arg[1:]
+		for j := 0; j < len(body); j++ {
+			c := body[j]
+			if c == '=' {
+				break
+			}
+			if f, hit := shortDenied[c]; hit {
+				return arg, f, true
+			}
+			if shortValue != nil && shortValue(c) {
+				// The rest of this argument is this option's value.
+				break
 			}
 		}
 	}
@@ -462,43 +516,15 @@ func matchFlagForm(arg, flag string) bool {
 	if strings.HasPrefix(flag, "--") {
 		return arg == flag || strings.HasPrefix(arg, flag+"=")
 	}
-	if len(flag) >= 2 && flag[0] == '-' {
-		// Single-dash flags: match the exact form and (for multi-character Go
-		// style flags) also the double-dash alias, with or without =value.
+	if len(flag) > 2 && flag[0] == '-' {
+		// Single-dash multi-character flags (Go/Terraform style) also accept
+		// the double-dash alias, with or without =value.
 		if arg == flag || strings.HasPrefix(arg, flag+"=") {
 			return true
 		}
-		if len(flag) > 2 {
-			if arg == "-"+flag || strings.HasPrefix(arg, "-"+flag+"=") {
-				return true
-			}
-			return false
-		}
-		if strings.HasPrefix(arg, flag) && !strings.HasPrefix(arg, "--") {
-			rest := arg[len(flag):]
-			if rest == "" || rest[0] == '=' || rest[0] != '-' {
-				return true
-			}
-		}
-		// Combined short flag cluster (letters only), e.g. -lc.
-		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") {
-			body := arg[1:]
-			if len(body) > 1 && len(body) <= 6 {
-				letters := true
-				for i := 0; i < len(body); i++ {
-					c := body[i]
-					if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-						letters = false
-						break
-					}
-				}
-				if letters && strings.ContainsRune(body, rune(flag[1])) {
-					return true
-				}
-			}
-		}
+		return arg == "-"+flag || strings.HasPrefix(arg, "-"+flag+"=")
 	}
-	return false
+	return arg == flag || strings.HasPrefix(arg, flag+"=")
 }
 
 var driveRootRe = regexp.MustCompile(`^[a-z]:/?$`)
@@ -596,8 +622,14 @@ func checkHostMount(src, cwd string, roots []string) (errCode, msg string) {
 	if isSensitiveHostPath(src) {
 		return ErrCodeHardDenied, "mounting host root or sensitive path is permanently blocked: " + src
 	}
-	if code, _ := ValidateWorkspacePathArg(roots, cwd, src); code != "" {
+	resolved, code, msg := resolveWorkspacePathArg(roots, cwd, src)
+	if code != "" {
 		return code, "mount source is outside the configured workspace roots: " + src
+	}
+	// A symlink or NTFS junction inside the workspace may point at a sensitive
+	// host directory; check the resolved real path as well.
+	if isSensitiveHostPath(resolved) {
+		return ErrCodeHardDenied, "mounting host root or sensitive path is permanently blocked: " + resolved
 	}
 	return "", ""
 }
@@ -821,13 +853,26 @@ func validateFlagPaths(args []string, cwd string, roots []string, what string, o
 	return "", ""
 }
 
+// validateGoStyleFlagPaths registers the double-dash alias accepted by Go and
+// Terraform flag parsers ("--o" for "-o", "--chdir" for "-chdir", ...).
+func validateGoStyleFlagPaths(args []string, cwd string, roots []string, what string, opts ...string) (string, string) {
+	expanded := make([]string, 0, len(opts)*2)
+	for _, o := range opts {
+		expanded = append(expanded, o)
+		if strings.HasPrefix(o, "-") && !strings.HasPrefix(o, "--") {
+			expanded = append(expanded, "-"+o)
+		}
+	}
+	return validateFlagPaths(args, cwd, roots, what, expanded...)
+}
+
 func terraformValidateArgs(args []string, cwd string, roots []string) (string, string) {
-	return validateFlagPaths(args, cwd, roots, "terraform",
+	return validateGoStyleFlagPaths(args, cwd, roots, "terraform",
 		"-chdir", "-out", "-state", "-state-out", "-var-file", "-plugin-dir")
 }
 
 func goValidateArgs(args []string, cwd string, roots []string) (string, string) {
-	return validateFlagPaths(args, cwd, roots, "go",
+	return validateGoStyleFlagPaths(args, cwd, roots, "go",
 		"-C", "-o", "-pkgdir", "-coverprofile", "-cpuprofile", "-memprofile",
 		"-blockprofile", "-mutexprofile", "-trace", "-outputdir", "-modfile")
 }
@@ -924,6 +969,9 @@ var curlHardDeniedFlags = []string{
 	"--proxy", "-x", "--preproxy",
 	"--socks4", "--socks4a", "--socks5", "--socks5-hostname",
 	"--connect-to", "--resolve", "--unix-socket", "--abstract-unix-socket",
+	// Never follow redirects: an allowed public URL could redirect to loopback
+	// or cloud metadata endpoints, bypassing validateCurlURL.
+	"-L", "--location", "--location-trusted",
 }
 
 var curlHardDeniedSet = presetStringSet(curlHardDeniedFlags...)
@@ -1377,6 +1425,46 @@ func validateCurlURL(raw string) (string, string) {
 
 var sqliteDeniedFragments = []string{
 	".shell", ".system", ".load", ".output", ".read", ".import", ".backup", ".restore",
+	".once", ".save", ".log", ".clone", ".excel",
+}
+
+// containsSQLiteDotCommand finds a blocked sqlite3 dot command at the start of
+// a value or after a separator/quote, avoiding false positives inside ordinary
+// file names such as "app.log" while still catching "SELECT 1; .shell x".
+func containsSQLiteDotCommand(s string) (string, bool) {
+	lower := strings.ToLower(s)
+	for _, frag := range sqliteDeniedFragments {
+		from := 0
+		for {
+			idx := strings.Index(lower[from:], frag)
+			if idx < 0 {
+				break
+			}
+			pos := from + idx
+			if pos == 0 || isSQLiteCommandBoundary(lower[pos-1]) {
+				// For longer commands, require end or a non-identifier char so
+				// ".log" does not match ".logger".
+				end := pos + len(frag)
+				if end >= len(lower) || !isSQLiteIdentByte(lower[end]) {
+					return frag, true
+				}
+			}
+			from = pos + 1
+		}
+	}
+	return "", false
+}
+
+func isSQLiteCommandBoundary(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', ';', '"', '\'':
+		return true
+	}
+	return false
+}
+
+func isSQLiteIdentByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
 var sqlite3BoolOpts = presetStringSet(
@@ -1388,11 +1476,8 @@ var sqlite3BoolOpts = presetStringSet(
 
 func sqlite3ValidateArgs(args []string, cwd string, roots []string) (string, string) {
 	for _, a := range args {
-		lower := strings.ToLower(a)
-		for _, frag := range sqliteDeniedFragments {
-			if strings.Contains(lower, frag) {
-				return ErrCodeHardDenied, "sqlite3 dot command is permanently blocked: " + frag
-			}
+		if frag, hit := containsSQLiteDotCommand(a); hit {
+			return ErrCodeHardDenied, "sqlite3 dot command is permanently blocked: " + frag
 		}
 	}
 	positional := make([]string, 0, 2)
@@ -1454,6 +1539,261 @@ func sqlite3ValidateArgs(args []string, cwd string, roots []string) (string, str
 		}
 		if code, _ := ValidateWorkspacePathArg(roots, cwd, db); code != "" {
 			return code, "sqlite3 database path is outside the configured workspace roots: " + db
+		}
+	}
+	return "", ""
+}
+
+// ---------------------------------------------------------------------------
+// rg / fd workspace path arguments
+// ---------------------------------------------------------------------------
+
+func validateSearchPathArg(what, label, val, cwd string, roots []string) (string, string) {
+	if val == "" {
+		return ErrCodeInvalidArguments, "empty path for " + what + " " + label
+	}
+	if code, _ := ValidateWorkspacePathArg(roots, cwd, val); code != "" {
+		return code, what + " path argument is outside the configured workspace roots: " + val
+	}
+	return "", ""
+}
+
+var rgLongValueOpts = presetStringSet(
+	"--regexp", "--file", "--encoding", "--max-count", "--threads", "--glob",
+	"--iglob", "--max-depth", "--type", "--type-not", "--type-add", "--type-clear",
+	"--after-context", "--before-context", "--context", "--context-separator",
+	"--field-context-separator", "--field-match-separator", "--max-columns",
+	"--max-columns-preview", "--max-filesize", "--replace", "--color", "--colors",
+	"--sort", "--sortr", "--engine", "--dfa-size-limit", "--regex-size-limit",
+	"--path-separator", "--hyperlink-format", "--hostname-bin", "--generate",
+	"--ignore-file", "--pre", "--pre-glob",
+)
+
+const rgShortValueOpts = "efEmjgdtTABCMr"
+
+func rgValidateArgs(args []string, cwd string, roots []string) (string, string) {
+	shortValues := rgShortValueOpts
+	positional := make([]string, 0, 4)
+	explicitPattern := false
+	filesMode := false
+	endOpts := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !endOpts && a == "--" {
+			endOpts = true
+			continue
+		}
+		if !endOpts && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				name := a
+				val := ""
+				hasVal := false
+				if idx := strings.Index(a, "="); idx > 0 {
+					name = a[:idx]
+					val = a[idx+1:]
+					hasVal = true
+				}
+				switch name {
+				case "--files":
+					filesMode = true
+					continue
+				case "--regexp":
+					explicitPattern = true
+				case "--file", "--ignore-file":
+					explicitPattern = true
+				}
+				if name == "--file" || name == "--ignore-file" {
+					if !hasVal {
+						if i+1 >= len(args) {
+							return ErrCodeInvalidArguments, "missing path for " + name
+						}
+						i++
+						val = args[i]
+					}
+					if code, msg := validateSearchPathArg("rg", name, val, cwd, roots); code != "" {
+						return code, msg
+					}
+					continue
+				}
+				if rgLongValueOpts[name] && !hasVal {
+					if i+1 >= len(args) {
+						return ErrCodeInvalidArguments, "missing value for " + name
+					}
+					i++
+				}
+				continue
+			}
+			body := a[1:]
+			for j := 0; j < len(body); j++ {
+				c := body[j]
+				if c == '=' {
+					break
+				}
+				if c == 'e' || c == 'f' {
+					explicitPattern = true
+					rest := body[j+1:]
+					val := strings.TrimPrefix(rest, "=")
+					if val == "" {
+						if i+1 >= len(args) {
+							return ErrCodeInvalidArguments, "missing value for -" + string(c)
+						}
+						i++
+						val = args[i]
+					}
+					if c == 'f' {
+						if code, msg := validateSearchPathArg("rg", "-f", val, cwd, roots); code != "" {
+							return code, msg
+						}
+					}
+					break
+				}
+				if strings.IndexByte(shortValues, c) >= 0 {
+					if j == len(body)-1 {
+						if i+1 >= len(args) {
+							return ErrCodeInvalidArguments, "missing value for -" + string(c)
+						}
+						i++
+					}
+					break
+				}
+			}
+			continue
+		}
+		positional = append(positional, a)
+	}
+	paths := positional
+	if !explicitPattern && !filesMode {
+		if len(positional) == 0 {
+			return "", ""
+		}
+		paths = positional[1:]
+	}
+	for _, p := range paths {
+		if p == "-" || p == "" {
+			continue
+		}
+		if code, msg := validateSearchPathArg("rg", "path", p, cwd, roots); code != "" {
+			return code, msg
+		}
+	}
+	return "", ""
+}
+
+var fdLongValueOpts = presetStringSet(
+	"--and", "--max-depth", "--min-depth", "--exact-depth", "--exclude",
+	"--type", "--extension", "--size", "--owner", "--changed-within",
+	"--changed-before", "--change-newer-than", "--change-older-than",
+	"--changed-after", "--newer", "--older", "--format", "--exec",
+	"--exec-batch", "--batch-size", "--ignore-file", "--color",
+	"--ignore-contain", "--threads", "--max-results", "--base-directory",
+	"--path-separator", "--search-path", "--max-buffer-time",
+)
+
+const fdShortValueOpts = "dEteSxXcjC"
+
+func fdValidateArgs(args []string, cwd string, roots []string) (string, string) {
+	positional := make([]string, 0, 4)
+	effectiveCwd := cwd
+	endOpts := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !endOpts && a == "--" {
+			endOpts = true
+			continue
+		}
+		if !endOpts && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				name := a
+				val := ""
+				hasVal := false
+				if idx := strings.Index(a, "="); idx > 0 {
+					name = a[:idx]
+					val = a[idx+1:]
+					hasVal = true
+				}
+				switch name {
+				case "--base-directory":
+					if !hasVal {
+						if i+1 >= len(args) {
+							return ErrCodeInvalidArguments, "missing path for " + name
+						}
+						i++
+						val = args[i]
+					}
+					resolved, code, _ := resolveWorkspacePathArg(roots, cwd, val)
+					if code != "" {
+						return code, "fd path argument is outside the configured workspace roots: " + val
+					}
+					effectiveCwd = resolved
+					continue
+				case "--ignore-file", "--search-path":
+					if !hasVal {
+						if i+1 >= len(args) {
+							return ErrCodeInvalidArguments, "missing path for " + name
+						}
+						i++
+						val = args[i]
+					}
+					if code, msg := validateSearchPathArg("fd", name, val, effectiveCwd, roots); code != "" {
+						return code, msg
+					}
+					continue
+				}
+				if fdLongValueOpts[name] && !hasVal {
+					if i+1 >= len(args) {
+						return ErrCodeInvalidArguments, "missing value for " + name
+					}
+					i++
+				}
+				continue
+			}
+			body := a[1:]
+			for j := 0; j < len(body); j++ {
+				c := body[j]
+				if c == '=' {
+					break
+				}
+				if c == 'C' {
+					rest := body[j+1:]
+					val := strings.TrimPrefix(rest, "=")
+					if val == "" {
+						if i+1 >= len(args) {
+							return ErrCodeInvalidArguments, "missing path for -C"
+						}
+						i++
+						val = args[i]
+					}
+					resolved, code, _ := resolveWorkspacePathArg(roots, cwd, val)
+					if code != "" {
+						return code, "fd path argument is outside the configured workspace roots: " + val
+					}
+					effectiveCwd = resolved
+					break
+				}
+				if strings.IndexByte(fdShortValueOpts, c) >= 0 {
+					if j == len(body)-1 {
+						if i+1 >= len(args) {
+							return ErrCodeInvalidArguments, "missing value for -" + string(c)
+						}
+						i++
+					}
+					break
+				}
+			}
+			continue
+		}
+		positional = append(positional, a)
+	}
+	// fd: [pattern] [path]... — only positional arguments after the first one
+	// are filesystem search paths.
+	if len(positional) > 1 {
+		for _, p := range positional[1:] {
+			if p == "" || p == "-" {
+				continue
+			}
+			if code, msg := validateSearchPathArg("fd", "path", p, effectiveCwd, roots); code != "" {
+				return code, msg
+			}
 		}
 	}
 	return "", ""
