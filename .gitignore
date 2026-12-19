@@ -1,0 +1,12 @@
+build/
+*.exe
+config.json
+config.json.tmp
+secrets/
+*.token
+*.bak
+help_cache.json
+mcp_cache.json
+audit*.json
+audit*.log
+*.local
