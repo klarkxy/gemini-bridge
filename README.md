@@ -91,6 +91,10 @@ gbctl audit
 - `config.json`、`secrets/`（DPAPI 加密、仅当前用户 + SYSTEM ACL）、`help_cache.json`、`mcp_cache.json`
   位于宿主程序同目录（可用 `-config` / `GEMINI_BRIDGE_CONFIG` 覆盖），不放在 Gemini 可写工作区。
 
+## Documentation
+
+- Agent 使用指南（沙箱命令 / `gb` / 云端 API 分工、退出码与断连恢复、幂等边界、Worktree 与多根配置）：[docs/agent-usage.md](docs/agent-usage.md)
+
 ## Development
 
 ```powershell

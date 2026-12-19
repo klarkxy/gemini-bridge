@@ -3,6 +3,7 @@
 package bridge
 
 import (
+	"fmt"
 	"sync"
 	"unsafe"
 
@@ -17,18 +18,18 @@ type jobObject struct {
 	assigned bool
 }
 
-func newJobObject() *jobObject {
+func newJobObject() (*jobObject, error) {
 	h, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("CreateJobObject: %w", err)
 	}
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 	if _, err := windows.SetInformationJobObject(h, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
 		_ = windows.CloseHandle(h)
-		return nil
+		return nil, fmt.Errorf("SetInformationJobObject: %w", err)
 	}
-	return &jobObject{h: h}
+	return &jobObject{h: h}, nil
 }
 
 func (j *jobObject) assign(pid uint32) bool {
@@ -47,6 +48,23 @@ func (j *jobObject) assign(pid uint32) bool {
 	j.assigned = true
 	j.mu.Unlock()
 	return true
+}
+
+// processAlive reports whether pid still exists and has not exited.
+func processAlive(pid uint32) bool {
+	if pid == 0 {
+		return false
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(h)
+	var code uint32
+	if err := windows.GetExitCodeProcess(h, &code); err != nil {
+		return false
+	}
+	return code == 259 // STILL_ACTIVE
 }
 
 func (j *jobObject) terminate(code uint32) {

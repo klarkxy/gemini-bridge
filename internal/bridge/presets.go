@@ -26,7 +26,10 @@ type Preset struct {
 	Commands      [][]string
 	HardDenyPaths [][]string
 	HardDenyFlags []string
-	ValidateArgs  func(args []string, cwd string, roots []string) (errCode, msg string)
+	// DefaultEnv lists extra safe host environment variables (normally
+	// toolchain caches) forwarded to CLI children for tools using this preset.
+	DefaultEnv   []string
+	ValidateArgs func(args []string, cwd string, roots []string) (errCode, msg string)
 }
 
 func cmdPaths(list ...string) [][]string {
@@ -272,6 +275,7 @@ func init() {
 		),
 		HardDenyPaths: cmdPaths("run", "generate", "install", "tool", "env"),
 		HardDenyFlags: []string{"-exec", "-toolexec", "-overlay"},
+		DefaultEnv:    []string{"GOPATH", "GOMODCACHE", "GOCACHE", "GOPROXY", "GOSUMDB", "GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOTMPDIR", "GOBIN"},
 		ValidateArgs:  goValidateArgs,
 	})
 	registerPreset(Preset{
@@ -281,6 +285,7 @@ func init() {
 		Commands:      cmdPaths("check", "test", "clippy", "build", "metadata", "tree", "doc", "fmt"),
 		HardDenyPaths: cmdPaths("install", "publish", "login", "logout", "run"),
 		HardDenyFlags: []string{"--config"},
+		DefaultEnv:    []string{"CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"},
 		ValidateArgs:  cargoValidateArgs,
 	})
 	registerPreset(Preset{
@@ -288,6 +293,7 @@ func init() {
 		Category:     PresetCategoryLanguage,
 		Description:  "Ruff Python 代码检查与格式化",
 		Commands:     cmdPaths("check", "format", "rule", "linter", "version"),
+		DefaultEnv:   []string{"RUFF_CACHE_DIR", "VIRTUAL_ENV"},
 		ValidateArgs: ruffValidateArgs,
 	})
 	registerPreset(Preset{
@@ -296,6 +302,7 @@ func init() {
 		Description:   "uv Python 包与环境查询",
 		Commands:      cmdPaths("pip list", "pip tree", "tree", "version", "python list"),
 		HardDenyPaths: cmdPaths("run", "tool", "x", "auth", "publish", "self"),
+		DefaultEnv:    []string{"UV_CACHE_DIR", "UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "UV_PYTHON_INSTALL_DIR", "VIRTUAL_ENV"},
 		ValidateArgs:  uvValidateArgs,
 	})
 	registerPreset(Preset{

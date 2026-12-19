@@ -50,8 +50,29 @@ type Config struct {
 	Auth        AuthConfig        `json:"auth"`
 	Workspace   WorkspaceConfig   `json:"workspace"`
 	Limits      Limits            `json:"limits"`
+	Env         EnvConfig         `json:"env,omitempty"`
 	Tools       []ToolConfig      `json:"tools"`
 	MCPServers  []MCPServerConfig `json:"mcp_servers"`
+}
+
+// EnvConfig controls the extra host environment variables forwarded to CLI
+// child processes. The minimal base environment and the built-in safe
+// allowlist (proxy and toolchain cache variables) are always applied;
+// GEMINI_BRIDGE_*, command-injection variables and the base system variables
+// can never be forwarded or overridden. Help probing and MCP stdio do not use
+// this configuration (they keep the minimal environment).
+type EnvConfig struct {
+	// Allow adds host environment variable names to the global CLI allowlist
+	// (case-insensitive, additive to the built-in safe defaults).
+	Allow []string `json:"allow,omitempty"`
+	// ToolAllow adds per-tool or per-preset allowlist entries. Keys may be a
+	// tool id or a preset id; entries are additive with the global allowlist.
+	ToolAllow map[string][]string `json:"tool_allow,omitempty"`
+	// Overrides sets literal environment values for CLI children (for example
+	// to tune the non-interactive defaults or point a cache variable at a
+	// custom directory). Credential-like names and protected variables are
+	// rejected; forward host credentials with Allow/ToolAllow instead.
+	Overrides map[string]string `json:"overrides,omitempty"`
 }
 
 type AuthConfig struct {
@@ -330,6 +351,130 @@ func ValidSecretRef(ref string) bool {
 	return true
 }
 
+// envBaseNames are the variables always provided from the host's minimal
+// environment; configuration may not re-allow or override them.
+var envBaseNames = map[string]bool{
+	"SYSTEMROOT": true, "SYSTEMDRIVE": true, "WINDIR": true, "PATH": true, "PATHEXT": true,
+	"TEMP": true, "TMP": true, "USERPROFILE": true, "HOMEDRIVE": true, "HOMEPATH": true,
+	"APPDATA": true, "LOCALAPPDATA": true, "PROGRAMFILES": true, "PROGRAMFILES(X86)": true,
+	"PROGRAMW6432": true, "PROGRAMDATA": true, "OS": true, "PROCESSOR_ARCHITECTURE": true,
+	"NUMBER_OF_PROCESSORS": true, "COMSPEC": true,
+}
+
+// envForbiddenNames are command-injection or shell-hook variables that are
+// never forwarded to CLI children, even when configured.
+var envForbiddenNames = map[string]bool{
+	// Dynamic loader / runtime hook injection.
+	"LD_PRELOAD": true, "LD_LIBRARY_PATH": true, "LD_AUDIT": true, "LD_DEBUG": true,
+	"DYLD_INSERT_LIBRARIES": true, "DYLD_LIBRARY_PATH": true, "DYLD_FRAMEWORK_PATH": true,
+	// Git / SSH command hooks and config injection.
+	"GIT_SSH": true, "GIT_SSH_COMMAND": true, "GIT_ASKPASS": true, "SSH_ASKPASS": true,
+	"GIT_EXEC_PATH": true, "GIT_PROXY_COMMAND": true, "GIT_CONFIG": true,
+	"GIT_CONFIG_GLOBAL": true, "GIT_CONFIG_SYSTEM": true, "GIT_CONFIG_COUNT": true,
+	"GIT_TEMPLATE_DIR": true, "GIT_EXTERNAL_DIFF": true, "GIT_PAGER": true, "PAGER": true,
+	// Shell startup / prompt hooks.
+	"BASH_ENV": true, "ENV": true, "SHELLOPTS": true, "BASHOPTS": true, "PS4": true,
+	"PROMPT_COMMAND": true, "IFS": true, "CDPATH": true, "GLOBIGNORE": true,
+	// Language runtime startup hooks.
+	"NODE_OPTIONS": true, "NODE_PATH": true, "PYTHONSTARTUP": true, "PYTHONPATH": true,
+	"PYTHONHOME": true, "PERL5OPT": true, "PERL5LIB": true, "RUBYOPT": true, "RUBYLIB": true,
+	"JAVA_TOOL_OPTIONS": true, "_JAVA_OPTIONS": true, "JDK_JAVA_OPTIONS": true,
+	"RUSTC_WRAPPER": true, "RUSTC_WORKSPACE_WRAPPER": true, "CARGO_BUILD_RUSTC_WRAPPER": true,
+	"CC": true, "CXX": true,
+}
+
+// envCredentialName reports whether a variable name looks like a credential.
+// Such names are never forwarded by default and are rejected in literal
+// Overrides (use Allow/ToolAllow to forward an explicitly confirmed host
+// credential variable instead of storing a secret in config.json).
+func envCredentialName(upper string) bool {
+	for _, marker := range []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY", "CREDENTIAL", "SESSION_KEY"} {
+		if strings.Contains(upper, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func validEnvName(name string) bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c == '_':
+		case i > 0 && c >= '0' && c <= '9':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validateEnvConfig(env EnvConfig) error {
+	checkName := func(where, raw string) error {
+		if raw != strings.TrimSpace(raw) || !validEnvName(raw) {
+			return fmt.Errorf("%s: invalid environment variable name %q", where, raw)
+		}
+		upper := strings.ToUpper(raw)
+		if envBaseNames[upper] {
+			return fmt.Errorf("%s: %q is a protected base environment variable", where, raw)
+		}
+		if strings.HasPrefix(upper, "GEMINI_BRIDGE_") || envForbiddenNames[upper] {
+			return fmt.Errorf("%s: %q is a forbidden environment variable", where, raw)
+		}
+		return nil
+	}
+	checkList := func(where string, names []string) error {
+		if len(names) > 128 {
+			return fmt.Errorf("%s: too many environment variables (max 128)", where)
+		}
+		seen := map[string]bool{}
+		for _, raw := range names {
+			if err := checkName(where, raw); err != nil {
+				return err
+			}
+			upper := strings.ToUpper(raw)
+			if seen[upper] {
+				return fmt.Errorf("%s: duplicate environment variable %q", where, raw)
+			}
+			seen[upper] = true
+		}
+		return nil
+	}
+	if err := checkList("env.allow", env.Allow); err != nil {
+		return err
+	}
+	if len(env.ToolAllow) > 64 {
+		return fmt.Errorf("env.tool_allow: too many entries (max 64)")
+	}
+	for key, names := range env.ToolAllow {
+		if !ValidID(key) {
+			return fmt.Errorf("env.tool_allow: invalid tool/preset key %q", key)
+		}
+		if err := checkList("env.tool_allow["+key+"]", names); err != nil {
+			return err
+		}
+	}
+	if len(env.Overrides) > 64 {
+		return fmt.Errorf("env.overrides: too many entries (max 64)")
+	}
+	for name, val := range env.Overrides {
+		if err := checkName("env.overrides", name); err != nil {
+			return err
+		}
+		upper := strings.ToUpper(name)
+		if envCredentialName(upper) {
+			return fmt.Errorf("env.overrides: %q looks like a credential; use env.allow/env.tool_allow to forward a host variable instead", name)
+		}
+		if len(val) > 4096 || strings.ContainsRune(val, 0) {
+			return fmt.Errorf("env.overrides[%s]: value is too long or contains invalid characters", name)
+		}
+	}
+	return nil
+}
+
 // ValidateConfig performs structural and safety validation.
 func ValidateConfig(cfg *Config) error {
 	if cfg == nil {
@@ -439,6 +584,9 @@ func ValidateConfig(cfg *Config) error {
 	}
 
 	seenMCP := map[string]bool{}
+	if err := validateEnvConfig(cfg.Env); err != nil {
+		return err
+	}
 	for i := range cfg.MCPServers {
 		s := &cfg.MCPServers[i]
 		if !ValidID(s.ID) {
